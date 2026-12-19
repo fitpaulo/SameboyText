@@ -3,22 +3,33 @@
 
 from __future__ import annotations
 
+import io
+import json
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import wave
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import NamedTuple
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QFont, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -27,11 +38,22 @@ from PyQt6.QtWidgets import (
 
 PORT = 55355
 TILEMAP = 0xC3A0
+BATTLE_FLAG = 0xD034
 WIDTH = 20
 HEIGHT = 18
 SPEAKER = 29
 ENGINE = "http://127.0.0.1:50021"
+CONFIG = Path.home() / ".config" / "sameboy-text" / "settings.json"
+LOG_DIR = Path(__file__).resolve().parent / "logs"
+CHOOSING_POKEMON = (
+    "Choosing a Pokémon. The names, levels, and HP are written on the game screen."
+)
 BOX = "┌─┐│└┘"
+CURSORS = "▶▷▼"
+# Spoken stretches keep this pause between them. A saved mp3 holds it as silence.
+LINE_GAP = 0.45
+# A page clear lasts about a third of a second. A menu stays up longer.
+SPEECH_GAP = 0.8
 
 # Tile indexes from the Japanese Gen 1 font. Marks sit on the row above.
 CHAR = {
@@ -140,6 +162,10 @@ def _top_bars(rows: list[bytes]) -> list[tuple[int, int, int]]:
             if x2 < WIDTH and row[x2] == 0x7B:
                 bars.append((x, y, x2))
                 x = x2 + 1
+            elif x2 > x + 1 and x2 < WIDTH and row[x2] == 0x79:
+                # The corner was covered by the box that starts here.
+                bars.append((x, y, x2))
+                x = x2
             else:
                 x += 1
     return bars
@@ -174,8 +200,21 @@ def _finish_box(
     return (x, y, x2, y2)
 
 
+def _message_box_under_list(rows: list[bytes]) -> tuple[int, int, int, int] | None:
+    # The mart list's bottom border is drawn on the message box's top border,
+    # so the ┐ is gone. The clerk's line is still in the box.
+    if rows[12][0] != 0x79 or rows[17][0] != 0x7D or rows[17][WIDTH - 1] != 0x7E:
+        return None
+    if any(rows[y][0] != 0x7C or rows[y][WIDTH - 1] != 0x7C for y in range(13, 17)):
+        return None
+    if any(rows[17][x] != 0x7A for x in range(1, WIDTH - 1)):
+        return None
+    return (0, 12, WIDTH - 1, 17)
+
+
 def text_boxes(rows: list[bytes]) -> list[tuple[int, int, int, int]]:
-    # Inclusive corners. A box drawn on top may cover the right edge of the one under it.
+    # Inclusive corners. A box drawn on top may cover the right edge of the one under it,
+    # including the top corner, as the fight menu does.
     found: list[tuple[int, int, int, int]] = []
     bars = _top_bars(rows)
     for overlap in (False, True):
@@ -185,6 +224,9 @@ def text_boxes(rows: list[bytes]) -> list[tuple[int, int, int, int]]:
             box = _finish_box(rows, x, y, x2, found, overlap)
             if box:
                 found.append(box)
+    covered = _message_box_under_list(rows)
+    if covered and covered not in found:
+        found.append(covered)
     return found
 
 
@@ -221,24 +263,485 @@ def visible_lines(screen: bytes) -> list[str]:
     return shown
 
 
+class Readout(NamedTuple):
+    # dialogue is None when the message box is not open, and [] when it is blank.
+    dialogue: list[str] | None
+    sides: list[list[str]]
+    loose: list[str]
+    # None when the battle byte was not read. Any non-zero value is a battle.
+    in_battle: bool | None = None
+    notice: str = ""
+
+
+def _rows(screen: bytes) -> list[bytes]:
+    return [screen[y * WIDTH:(y + 1) * WIDTH] for y in range(HEIGHT)]
+
+
+def readout(screen: bytes) -> Readout:
+    rows = _rows(screen)
+    found = text_boxes(rows)
+    if not found:
+        return Readout(None, [], _lines_in(rows, []))
+    # The message box opens at the bottom left. The move list starts higher,
+    # and the type box and the fight menu start further right.
+    dialogue = None
+    sides = []
+    for box in sorted(found, key=lambda item: (item[1], item[0])):
+        lines = _lines_in(rows, [box])
+        if box[0] == 0 and box[1] == 12 and dialogue is None:
+            dialogue = lines
+        elif lines:
+            sides.append(lines)
+    return Readout(dialogue, sides, [])
+
+
+def _level_row(row: bytes) -> bool:
+    # The level mark is ぃ, and the digits sit in the next tiles.
+    for index, tile in enumerate(row[:-1]):
+        if tile == 0x6E and 0xF6 <= row[index + 1] <= 0xFF:
+            return True
+    return False
+
+
+def _hp_bar(row: bytes) -> bool:
+    # Ｃ is the left of the bar and Ｍ is the right. On this screen the bar
+    # sits on the row above the level.
+    return 0x62 in row and 0x6C in row
+
+
+def choosing_pokemon(screen: bytes) -> bool:
+    rows = _rows(screen)
+    boxes = text_boxes(rows)
+    if not any(box[0] == 0 and box[1] == 12 for box in boxes):
+        return False
+    return any(
+        _level_row(rows[y]) and _hp_bar(rows[y - 1]) for y in range(1, 12)
+    )
+
+
 def spoken_lines(text: str) -> list[str]:
+    skip = f"{BOX}{CURSORS}"
     lines = []
     for line in text.replace("\u2029", "\n").splitlines():
-        cleaned = "".join(ch for ch in line if ch not in BOX).strip()
+        cleaned = "".join(ch for ch in line if ch not in skip).strip()
         if cleaned:
             lines.append(cleaned)
     return lines
+
+
+# A line break with one of these after it is a new stretch. Anything else flows on.
+BREAKS = "。！？…．．，"
+
+
+def playback_groups(text: str) -> list[str]:
+    # A wrapped sentence has no punctuation at the line break, so it is spoken
+    # as one stretch. A blank line, or punctuation, keeps the gap.
+    skip = f"{BOX}{CURSORS}"
+    groups: list[str] = []
+    current = ""
+    for line in text.replace("\u2029", "\n").splitlines():
+        cleaned = "".join(ch for ch in line if ch not in skip).strip()
+        if not cleaned:
+            if current:
+                groups.append(current)
+                current = ""
+            continue
+        current += cleaned
+        if cleaned[-1] in BREAKS:
+            groups.append(current)
+            current = ""
+    if current:
+        groups.append(current)
+    return groups
 
 
 def speakable(text: str) -> str:
     return "\n".join(spoken_lines(text))
 
 
-def read_tilemap() -> bytes:
+def utterance(line: str, *, slow: bool = False) -> str:
+    # The blank between words is only spacing. VOICEVOX reads it as a comma.
+    # Slow mode leaves the blank in so that pause comes back.
+    if slow:
+        return line
+    return line.replace("\u3000", "").replace(" ", "")
+
+
+def mp3_filename(lines: list[str]) -> str:
+    text = utterance(lines[0]) if lines else ""
+    cleaned = "".join(ch for ch in text if ch.isprintable() and ch not in '/\\:')
+    return (cleaned[:24] or "sameboy-text") + ".mp3"
+
+
+def encode_mp3(wav: bytes) -> bytes:
+    # Preply shows a wav as zero length. The same speech as an mp3 keeps its length.
+    # Writing a real file lets ffmpeg store that length in the mp3 header.
+    with tempfile.TemporaryDirectory(prefix="sameboy-text-") as folder:
+        wav_path = Path(folder) / "speech.wav"
+        mp3_path = Path(folder) / "speech.mp3"
+        wav_path.write_bytes(wav)
+        result = subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(wav_path),
+                "-codec:a", "libmp3lame", "-q:a", "2",
+                str(mp3_path),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0 or not mp3_path.exists():
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(detail or "ffmpeg could not write the mp3.")
+        return mp3_path.read_bytes()
+
+
+def join_wavs(chunks: list[bytes], gap: float = LINE_GAP) -> bytes:
+    # One file, with the same pause Play waits between stretches.
+    if not chunks:
+        raise ValueError("No audio to save.")
+    frames: list[bytes] = []
+    params = None
+    silence = b""
+    for index, chunk in enumerate(chunks):
+        with wave.open(io.BytesIO(chunk)) as src:
+            if params is None:
+                params = src.getparams()
+                silence = b"\x00" * (
+                    round(params.framerate * gap) * params.nchannels * params.sampwidth
+                )
+            elif (src.getnchannels(), src.getsampwidth(), src.getframerate()) != (
+                params.nchannels,
+                params.sampwidth,
+                params.framerate,
+            ):
+                raise ValueError("VOICEVOX returned a different wav.")
+            if index:
+                frames.append(silence)
+            frames.append(src.readframes(src.getnframes()))
+    out = io.BytesIO()
+    with wave.open(out, "wb") as dst:
+        dst.setparams(params)
+        dst.writeframes(b"".join(frames))
+    return out.getvalue()
+
+
+def _plain(lines: list[str]) -> list[str]:
+    return spoken_lines("\n".join(lines))
+
+
+def _continues(old: str, new: str) -> bool:
+    if new.startswith(old):
+        return True
+    if not old or len(new) < len(old) or not new.startswith(old[:-1]):
+        return False
+    changed = new[len(old) - 1]
+    base = old[-1]
+    return DAKUTEN.get(base) == changed or HANDAKUTEN.get(base) == changed
+
+
+def _grew(old: list[str], new: list[str]) -> bool:
+    # Still the same page: existing lines only lengthen, and a line may gain ゛ or ゜.
+    if not old or len(new) < len(old):
+        return False
+    return all(_continues(before, after) for before, after in zip(old, new))
+
+
+def _departed(old: list[str], new: list[str]) -> list[str]:
+    # A scroll leaves the bottom line on screen. Anything above it has gone.
+    if not new:
+        return old
+    overlap = min(len(old), len(new))
+    for size in range(overlap, 0, -1):
+        if old[-size:] == new[:size]:
+            return old[:-size]
+    return old
+
+
+class DialogueHistory:
+    def __init__(self) -> None:
+        self._pages: list[list[str]] = []
+        self._gaps: list[bool] = []
+        self._settled: list[str] = []
+        self._live: list[str] = []
+        self._repeats = 0
+        self._empty_since: float | None = None
+        self._gap_next = False
+        self._pending_gap = False
+        self._battle: bool | None = None
+        self._battle_now: bool | None = None
+        # Every kept page, including ones the window has dropped.
+        self._archive: list[tuple[bool | None, bool, list[str]]] = []
+
+    def set_battle(self, in_battle: bool | None) -> None:
+        # The latest fight flag. A speech already on screen keeps the flag it started with.
+        if in_battle is None:
+            return
+        self._battle_now = in_battle
+        if self._battle is None:
+            self._battle = in_battle
+
+    def _uncover(self, lines: list[str]) -> bool:
+        # The switch menu covers the message box, so the line looks like it left.
+        # When the same line comes back, it is still the one already kept.
+        if lines and not self._live and not self._settled and self._pages and lines == self._pages[-1]:
+            self._pop_kept()
+            self._settled = list(lines)
+            self._live = list(lines)
+            self._repeats = 1
+            self._empty_since = None
+            return True
+        return False
+
+    def separate(self) -> None:
+        # Overworld and battle are different speeches. The next new line starts one.
+        self._pending_gap = True
+
+    def _apply_separate(self, lines: list[str]) -> None:
+        if not self._pending_gap or not lines:
+            return
+        previous = self._live or self._settled
+        if previous and _grew(previous, lines):
+            return
+        if previous:
+            page = self._live or self._settled
+            if page and not (self._pages and self._pages[-1] == page):
+                # Keep the gap this page already had. The fight break is the next speech.
+                self._push(page)
+            self._settled = []
+        if self._pages or self._settled:
+            self._gap_next = True
+        self._pending_gap = False
+        # The page stored above stays in the log it started in. The next speech switches.
+        if self._battle_now is not None:
+            self._battle = self._battle_now
+
+    def note(self, lines: list[str], now: float) -> None:
+        lines = _plain(lines)
+        # The mart list is drawn on the message box's top edge, so the box
+        # vanishes on the next poll. The line just finished has not sat still,
+        # and without this it leaves the window.
+        if (
+            not lines
+            and self._live
+            and self._live != self._settled
+            and (not self._settled or _grew(self._settled, self._live))
+        ):
+            self._settled = list(self._live)
+        if lines != self._live:
+            self._apply_separate(lines)
+            if self._uncover(lines):
+                return
+        if lines == self._live:
+            self._repeats += 1
+        else:
+            self._live = lines
+            self._repeats = 0
+        if not lines:
+            if self._empty_since is None:
+                self._empty_since = now
+        elif self._empty_since is not None:
+            if now - self._empty_since >= SPEECH_GAP and (self._pages or self._settled):
+                self._gap_next = True
+            self._empty_since = None
+        # A scroll passes through a broken frame. Wait until the text sits still
+        # before keeping what left, or that frame is stored as its own page.
+        if self._repeats < 1 or lines == self._settled:
+            return
+        self._commit(lines)
+
+    def _commit(self, lines: list[str]) -> None:
+        old = self._settled
+        if lines and not old and self._pages and lines == self._pages[-1]:
+            # The box only blinked, or a menu covered it. The same page came back.
+            self._pop_kept()
+            self._settled = lines
+            return
+        if old and not lines:
+            self._push(old)
+        elif old and not _grew(old, lines):
+            left = _departed(old, lines)
+            if left:
+                self._push(left)
+        self._settled = lines
+
+    def _bridge(self) -> list[str]:
+        # Lines that have left the box but have not been kept yet.
+        old = self._settled
+        live = self._live
+        if not old or old == live:
+            return []
+        if live and _grew(old, live):
+            return []
+        if not live:
+            return old
+        return _departed(old, live)
+
+    def _push(self, lines: list[str]) -> None:
+        if self._pages and self._pages[-1] == lines and not self._gap_next:
+            return
+        self._pages.append(lines)
+        self._gaps.append(self._gap_next)
+        self._archive.append((self._battle, self._gap_next, list(lines)))
+        self._gap_next = False
+        while sum(len(page) for page in self._pages) > 60 and len(self._pages) > 1:
+            self._pages.pop(0)
+            self._gaps.pop(0)
+        if self._gaps:
+            self._gaps[0] = False
+
+    def _head(self) -> list[str]:
+        kept: list[str] = []
+        for gap, page in zip(self._gaps, self._pages):
+            if gap and kept:
+                kept.append("")
+            kept.extend(page)
+        kept.extend(self._bridge())
+        return kept
+
+    def text(self) -> str:
+        out = self._head()
+        if self._live:
+            if self._gap_next and out:
+                out.append("")
+            out.extend(self._live)
+        return "\n".join(out)
+
+    def live_offset(self) -> int | None:
+        # The live page is the one still on the game screen. Older pages sit above it.
+        if not self._live:
+            return None
+        head = self._head()
+        if not head:
+            return 0
+        gap = 2 if self._gap_next else 1
+        return len("\n".join(head)) + gap
+
+    def _pop_kept(self) -> None:
+        self._pages.pop()
+        self._gap_next = self._gaps.pop()
+        self._archive.pop()
+
+    def logged(self, in_battle: bool) -> tuple[list[list[str]], bool]:
+        # Speeches for one play log, and whether the last one is still on screen.
+        speeches: list[list[str]] = []
+
+        def add(page: list[str], gap: bool) -> None:
+            if not page:
+                return
+            if gap or not speeches:
+                speeches.append(list(page))
+            else:
+                speeches[-1].extend(page)
+
+        for battle, gap, page in self._archive:
+            if battle is in_battle:
+                add(page, gap)
+        open_now = False
+        if self._battle is in_battle:
+            bridge = self._bridge()
+            if bridge:
+                add(bridge, False)
+                open_now = True
+            if self._live:
+                add(self._live, bool(self._gap_next) and bool(speeches))
+                open_now = True
+        return speeches, open_now
+
+
+def render_log(speeches: list[list[str]], last_open: bool) -> str:
+    # A trailing blank line means the last speech has left the box. While it is
+    # still on screen the file ends on that speech, so a restart continues it.
+    parts = ["\n".join(speech) for speech in speeches if speech]
+    if not parts:
+        return ""
+    text = "\n\n".join(parts) + "\n"
+    if not last_open:
+        text += "\n"
+    return text
+
+
+def parse_log(text: str) -> tuple[list[list[str]], list[str] | None]:
+    if not text:
+        return [], None
+    closed = text.endswith("\n\n")
+    body = text[:-2] if closed else text[:-1] if text.endswith("\n") else text
+    if not body:
+        return [], None
+    speeches = [block.split("\n") for block in body.split("\n\n")]
+    if closed:
+        return speeches, None
+    return speeches[:-1], speeches[-1]
+
+
+def _overlap_tail(old: list[str], new: list[str]) -> int:
+    for size in range(min(len(old), len(new)), 0, -1):
+        if old[-size:] == new[:size]:
+            return size
+    return 0
+
+
+def _same_open_speech(old: list[str], new: list[str]) -> bool:
+    return old == new or _grew(old, new) or _overlap_tail(old, new) > 0
+
+
+def _merge_open(old: list[str], new: list[str]) -> list[str]:
+    if _grew(old, new):
+        return list(new)
+    size = _overlap_tail(old, new)
+    if size and len(new) > size:
+        return old[:-size] + list(new)
+    if size:
+        return list(old)
+    return list(new)
+
+
+class LogFile:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.raw = path.read_text(encoding="utf-8") if path.is_file() else ""
+        self._speeches, self._open = parse_log(self.raw)
+
+    def update(self, speeches: list[list[str]], last_open: bool) -> None:
+        pending = [speech for speech in speeches if speech]
+        if not pending:
+            return
+        text = self._compose(pending, last_open)
+        if text == self.raw:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = Path(str(self.path) + ".tmp")
+        temporary.write_text(text, encoding="utf-8")
+        temporary.replace(self.path)
+        self.raw = text
+
+    def _compose(self, speeches: list[list[str]], last_open: bool) -> str:
+        base = [list(speech) for speech in self._speeches]
+        pending = [list(speech) for speech in speeches]
+        if self._open is not None:
+            if _same_open_speech(self._open, pending[0]):
+                pending[0] = _merge_open(self._open, pending[0])
+            else:
+                base.append(list(self._open))
+        return render_log(base + pending, last_open)
+
+
+class PlayLogs:
+    def __init__(self, folder: Path) -> None:
+        self.overworld = LogFile(folder / "overworld.txt")
+        self.battle = LogFile(folder / "battle.txt")
+
+    def update(self, history: DialogueHistory) -> None:
+        for in_battle, log in ((False, self.overworld), (True, self.battle)):
+            speeches, last_open = history.logged(in_battle)
+            log.update(speeches, last_open)
+
+
+def read_core_memory(addr: int, length: int) -> bytes:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(0.4)
     try:
-        sock.sendto(f"READ_CORE_MEMORY {TILEMAP:X} {WIDTH * HEIGHT}\n".encode(), ("127.0.0.1", PORT))
+        sock.sendto(f"READ_CORE_MEMORY {addr:X} {length}\n".encode(), ("127.0.0.1", PORT))
         packet = sock.recv(8192)
     except TimeoutError:
         raise ConnectionError(WAITING) from None
@@ -255,16 +758,20 @@ def read_tilemap() -> bytes:
             raise ConnectionError("RetroArch is up. Load the game.")
         raise ConnectionError(detail or "RetroArch could not read the screen.")
     data = bytes(int(part, 16) for part in rest.split())
-    if len(data) < WIDTH * HEIGHT:
-        data = data.ljust(WIDTH * HEIGHT, b"\x00")
-    return data[: WIDTH * HEIGHT]
+    if len(data) < length:
+        data = data.ljust(length, b"\x00")
+    return data[:length]
 
 
-def synthesize(text: str) -> bytes:
+def read_tilemap() -> bytes:
+    return read_core_memory(TILEMAP, WIDTH * HEIGHT)
+
+
+def synthesize(text: str, speaker: int = SPEAKER) -> bytes:
     query_url = (
         ENGINE
         + "/audio_query?speaker="
-        + str(SPEAKER)
+        + str(speaker)
         + "&text="
         + urllib.parse.quote(text)
     )
@@ -275,7 +782,7 @@ def synthesize(text: str) -> bytes:
         ).read()
         return urllib.request.urlopen(
             urllib.request.Request(
-                ENGINE + "/synthesis?speaker=" + str(SPEAKER),
+                ENGINE + "/synthesis?speaker=" + str(speaker),
                 data=query,
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -287,7 +794,7 @@ def synthesize(text: str) -> bytes:
 
 
 class Reader(QThread):
-    updated = pyqtSignal(str, str)
+    updated = pyqtSignal(str, object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -299,31 +806,40 @@ class Reader(QThread):
     def run(self) -> None:
         while self._run:
             try:
-                lines = visible_lines(read_tilemap())
-                text = "\n".join(lines)
-                status = "Select the words, then Play." if text else "Connected. No text on the screen."
+                screen = read_tilemap()
+                in_battle = bool(read_core_memory(BATTLE_FLAG, 1)[0])
+                got = readout(screen)._replace(
+                    in_battle=in_battle,
+                    notice=CHOOSING_POKEMON if in_battle and choosing_pokemon(screen) else "",
+                )
+                if got.dialogue is not None or got.sides or got.loose:
+                    status = "Select the words, then Play."
+                else:
+                    status = "Connected. No text on the screen."
             except ConnectionError as error:
                 status = str(error)
-                text = ""
+                got = Readout(None, [], [])
             except Exception as error:
                 status = str(error)
-                text = ""
-            self.updated.emit(status, text)
+                got = Readout(None, [], [])
+            self.updated.emit(status, got)
             self.msleep(250)
 
 
 class Player(QThread):
     result = pyqtSignal(str)
 
-    def __init__(self, lines: list[str]) -> None:
+    def __init__(self, lines: list[str], speaker: int, slow: bool) -> None:
         super().__init__()
         self._lines = lines
+        self._speaker = speaker
+        self._slow = slow
 
     def run(self) -> None:
         paths: list[str] = []
         try:
             for line in self._lines:
-                wav = synthesize(line)
+                wav = synthesize(utterance(line, slow=self._slow), self._speaker)
                 handle = tempfile.NamedTemporaryFile(prefix="sameboy-text-", suffix=".wav", delete=False)
                 handle.write(wav)
                 handle.close()
@@ -331,7 +847,7 @@ class Player(QThread):
             for index, path in enumerate(paths):
                 subprocess.run(["pw-play", path], check=True)
                 if index + 1 < len(paths):
-                    time.sleep(0.45)
+                    time.sleep(LINE_GAP)
             self.result.emit("")
         except Exception as error:
             self.result.emit(str(error))
@@ -340,86 +856,571 @@ class Player(QThread):
                 Path(path).unlink(missing_ok=True)
 
 
+class Recorder(QThread):
+    result = pyqtSignal(str)
+
+    def __init__(self, lines: list[str], speaker: int, slow: bool, path: str) -> None:
+        super().__init__()
+        self._lines = lines
+        self._speaker = speaker
+        self._slow = slow
+        self._path = path
+
+    def run(self) -> None:
+        try:
+            chunks = [
+                synthesize(utterance(line, slow=self._slow), self._speaker)
+                for line in self._lines
+            ]
+            Path(self._path).write_bytes(encode_mp3(join_wavs(chunks)))
+            self.result.emit("")
+        except Exception as error:
+            self.result.emit(str(error))
+
+
+def load_settings() -> dict:
+    try:
+        return json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_settings(settings: dict) -> None:
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps(settings), encoding="utf-8")
+
+
+def save_settings(speaker: int, slow: bool) -> None:
+    settings = load_settings()
+    settings["speaker"] = speaker
+    settings["slow"] = slow
+    _write_settings(settings)
+
+
+def remember_save_dir(path: str) -> None:
+    settings = load_settings()
+    settings["saveDir"] = str(Path(path).expanduser().parent)
+    _write_settings(settings)
+
+
+def save_start(folder: object, name: str) -> str:
+    # The next Save mp3 opens in the last folder that was used.
+    path = Path(folder).expanduser() if isinstance(folder, str) and folder else Path.home()
+    if not path.is_dir():
+        path = Path.home()
+    return str(path / name)
+
+
+def load_voices() -> list[tuple[str, list[tuple[str, int]]]]:
+    try:
+        with urllib.request.urlopen(ENGINE + "/speakers", timeout=2) as reply:
+            data = json.loads(reply.read().decode())
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+        return [("No.7", [("ノーマル", SPEAKER)])]
+    voices = []
+    for speaker in data:
+        styles = [
+            (style.get("name") or "style", int(style["id"]))
+            for style in speaker.get("styles", [])
+            if "id" in style
+        ]
+        if styles:
+            voices.append((speaker.get("name") or "voice", styles))
+    return voices or [("No.7", [("ノーマル", SPEAKER)])]
+
+
+def card_from_lines(selected: str, lines: list[str]) -> tuple[str, str] | None:
+    reading = utterance(speakable(selected.replace("\u2029", "\n")).replace("\n", ""))
+    if not reading:
+        return None
+    sentence = "".join(utterance(speakable(line)) for line in lines)
+    return reading, sentence
+
+
+POKEMON_DECK = "ポケモンブルー (gen 1)"
+
+
+def anki_query_reading(reading: str) -> str:
+    escaped = reading.replace("\\", "\\\\").replace('"', '\\"')
+    return f'deck:"{POKEMON_DECK}" note:Pokemon Reading:"{escaped}"'
+
+
+def anki(action: str, **params: object) -> object:
+    payload = json.dumps({"action": action, "version": 6, "params": params}).encode()
+    request = urllib.request.Request(
+        "http://127.0.0.1:8765",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as reply:
+            body = json.loads(reply.read().decode())
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+        raise ConnectionError("Anki is not open.") from error
+    if body.get("error"):
+        raise ConnectionError(str(body["error"]))
+    return body.get("result")
+
+
+class CardDialog(QDialog):
+    def __init__(self, word: str, reading: str, sentence: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Anki card")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setMinimumWidth(420)
+        font = QFont("WenQuanYi Zen Hei Mono", 14)
+        self.word = QLineEdit(word)
+        self.reading = QLineEdit(reading)
+        self.part = QComboBox()
+        self.part.setEditable(True)
+        self.part.addItems(
+            ["", "noun", "verb", "い-adjective", "な-adjective", "adverb", "particle", "auxiliary", "expression"]
+        )
+        self.part.setCurrentText("")
+        self.meaning = QLineEdit()
+        self.sentence = QLineEdit(sentence)
+        self.notes = QPlainTextEdit()
+        self.notes.setFixedHeight(72)
+        for field in (self.word, self.reading, self.part, self.meaning, self.sentence, self.notes):
+            field.setFont(font)
+        self.message = QLabel("")
+        self.message.setWordWrap(True)
+        form = QFormLayout()
+        form.addRow("Word", self.word)
+        form.addRow("Reading", self.reading)
+        form.addRow("Part of speech", self.part)
+        form.addRow("Meaning", self.meaning)
+        form.addRow("Sentence", self.sentence)
+        form.addRow("Notes", self.notes)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        add = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if add is not None:
+            add.setText("Add")
+        buttons.accepted.connect(self._add)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(self.message)
+        layout.addWidget(buttons)
+
+    def _add(self) -> None:
+        reading = self.reading.text().strip()
+        if not reading:
+            self.message.setText("The reading is empty.")
+            return
+        word = self.word.text().strip() or reading
+        try:
+            existing = anki("findNotes", query=anki_query_reading(reading))
+            if existing:
+                self.message.setText("That reading is already in the Pokémon deck.")
+                return
+            anki(
+                "addNote",
+                note={
+                    "deckName": POKEMON_DECK,
+                    "modelName": "Pokemon",
+                    "fields": {
+                        "Word": word,
+                        "Reading": reading,
+                        "Part of speech": self.part.currentText().strip(),
+                        "Meaning": self.meaning.text().strip(),
+                        "Sentence": self.sentence.text().strip(),
+                        "Notes": self.notes.toPlainText().strip(),
+                        "Picture": "",
+                        "Audio": "",
+                    },
+                    "options": {"allowDuplicate": False},
+                    "tags": [],
+                },
+            )
+        except ConnectionError as error:
+            self.message.setText(str(error))
+            return
+        self.accept()
+
+
 class Window(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("SameBoy text")
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.resize(520, 420)
-        self._text = ""
+        self.resize(520, 560)
         self._status = ""
+        self._base_status = ""
         self._player: Player | None = None
+        self._recorder: Recorder | None = None
         self._clear_after_play = False
+        self._playing: QPlainTextEdit | None = None
+        self._focused: QPlainTextEdit | None = None
+        self._in_battle: bool | None = None
+        self.history = DialogueHistory()
+        self.logs = PlayLogs(LOG_DIR)
+        self.side_views: list[QPlainTextEdit] = []
+        saved = load_settings()
 
         self.status = QLabel("Looking for RetroArch…")
         self.status.setWordWrap(True)
-        self.view = QPlainTextEdit()
-        self.view.setReadOnly(True)
-        self.view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.view.setFont(QFont("WenQuanYi Zen Hei Mono", 18))
+        self.dialogue_view = self._make_view()
+        self._focused = self.dialogue_view
+        self.side_host = QWidget()
+        self.side_layout = QVBoxLayout(self.side_host)
+        self.side_layout.setContentsMargins(0, 8, 0, 0)
+        self.side_layout.setSpacing(8)
+        self.side_host.hide()
+
+        ui_font = QFont("WenQuanYi Zen Hei Mono", 12)
+        self.voice_box = QComboBox()
+        self.style_box = QComboBox()
+        self.voice_box.setFont(ui_font)
+        self.style_box.setFont(ui_font)
+        self._fill_voices(load_voices(), int(saved.get("speaker", SPEAKER)))
+        self.voice_box.currentIndexChanged.connect(self._voice_changed)
+        self.style_box.currentIndexChanged.connect(self._save_voice)
+        self.slow_box = QCheckBox("Slow")
+        self.slow_box.setChecked(bool(saved.get("slow", False)))
+        self.slow_box.toggled.connect(self._save_voice)
+        self.card_btn = QPushButton("Card")
+        self.card_btn.clicked.connect(self.make_card)
+        self.export_btn = QPushButton("Export")
+        self.export_btn.clicked.connect(self.export_history)
+        self.save_btn = QPushButton("Save mp3")
+        self.save_btn.clicked.connect(self.save_mp3)
         self.play_btn = QPushButton("Play selection")
         self.play_btn.clicked.connect(self.play)
 
         layout = QVBoxLayout(self)
         layout.addWidget(self.status)
-        layout.addWidget(self.view, 1)
+        layout.addWidget(self.dialogue_view, 2)
+        layout.addWidget(self.side_host, 1)
+        voices = QHBoxLayout()
+        voices.addWidget(self.voice_box, 1)
+        voices.addWidget(self.style_box, 1)
+        voices.addWidget(self.slow_box)
+        layout.addLayout(voices)
         row = QHBoxLayout()
         row.addStretch(1)
+        row.addWidget(self.card_btn)
+        row.addWidget(self.export_btn)
+        row.addWidget(self.save_btn)
         row.addWidget(self.play_btn)
         layout.addLayout(row)
+
+        app = QApplication.instance()
+        if app is not None:
+            app.focusChanged.connect(self._mark_focus)
+        self._mark_focus()
 
         self.reader = Reader()
         self.reader.updated.connect(self.on_screen)
         self.reader.start()
 
-    def on_screen(self, status: str, text: str) -> None:
-        if status != self._status:
-            self._status = status
-            self.status.setText(status)
-        if text != self._text:
-            self._text = text
-            self.view.setPlainText(text)
+    def _make_view(self) -> QPlainTextEdit:
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        view.setFont(QFont("WenQuanYi Zen Hei Mono", 18))
+        view.setTabChangesFocus(True)
+        view.setMinimumHeight(72)
+        return view
 
-    def play(self) -> None:
-        cursor = self.view.textCursor()
+    def _views(self) -> list[QPlainTextEdit]:
+        return [self.dialogue_view, *self.side_views]
+
+    def _mark_focus(self, _old=None, new=None) -> None:
+        # Play is a button, so the click moves focus off the text. Remember the box.
+        if isinstance(new, QPlainTextEdit) and new in self._views():
+            self._focused = new
+        elif new is None:
+            current = QApplication.focusWidget()
+            if isinstance(current, QPlainTextEdit) and current in self._views():
+                self._focused = current
+        if self._focused not in self._views():
+            self._focused = None
+        chosen = (
+            "QPlainTextEdit { border: 2px solid palette(highlight);"
+            " background: palette(base); color: palette(text); }"
+        )
+        quiet = (
+            "QPlainTextEdit { border: 1px solid palette(mid);"
+            " background: palette(base); color: palette(text); }"
+        )
+        for view in self._views():
+            style = chosen if view is self._focused else quiet
+            if view.styleSheet() != style:
+                view.setStyleSheet(style)
+
+    def _replace(self, view: QPlainTextEdit, text: str) -> bool:
+        if view.toPlainText() == text:
+            return False
+        cursor = view.textCursor()
+        start, end = cursor.selectionStart(), cursor.selectionEnd()
+        point = cursor.position()
+        view.setPlainText(text)
+        limit = len(text)
+        cursor = view.textCursor()
+        if start != end:
+            cursor.setPosition(min(start, limit))
+            cursor.setPosition(min(end, limit), QTextCursor.MoveMode.KeepAnchor)
+        else:
+            cursor.setPosition(min(point, limit))
+        view.setTextCursor(cursor)
+        return True
+
+    def _follow_live(self) -> None:
+        # History stays on screen, so a new overworld line would sit below the fold
+        # and Play would keep reading the old line the cursor was left on.
+        offset = self.history.live_offset()
+        view = self.dialogue_view
+        if offset is None or view.textCursor().hasSelection():
+            return
+        cursor = view.textCursor()
+        if cursor.position() < offset:
+            cursor.setPosition(min(offset, len(view.toPlainText())))
+            view.setTextCursor(cursor)
+        view.verticalScrollBar().setValue(view.verticalScrollBar().maximum())
+
+    def _show_sides(self, sides: list[list[str]]) -> None:
+        texts = ["\n".join(lines) for lines in sides]
+        if len(texts) != len(self.side_views):
+            if self._focused in self.side_views:
+                self._focused = None
+            while self.side_layout.count():
+                item = self.side_layout.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
+            self.side_views = []
+            for text in texts:
+                view = self._make_view()
+                view.setPlainText(text)
+                self.side_layout.addWidget(view)
+                self.side_views.append(view)
+        else:
+            for view, text in zip(self.side_views, texts):
+                self._replace(view, text)
+        self.side_host.setVisible(bool(texts))
+
+    def _fill_voices(self, voices: list[tuple[str, list[tuple[str, int]]]], speaker: int) -> None:
+        self.voice_box.blockSignals(True)
+        self.style_box.blockSignals(True)
+        self.voice_box.clear()
+        chosen = 0
+        for index, (name, styles) in enumerate(voices):
+            self.voice_box.addItem(name, styles)
+            if any(sid == speaker for _style, sid in styles):
+                chosen = index
+        self.voice_box.setCurrentIndex(chosen)
+        self.voice_box.blockSignals(False)
+        self.style_box.blockSignals(False)
+        self._fill_styles(speaker)
+
+    def _fill_styles(self, prefer: int | None = None) -> None:
+        styles = self.voice_box.currentData() or []
+        current = self.style_box.currentText()
+        self.style_box.blockSignals(True)
+        self.style_box.clear()
+        chosen = 0
+        for index, (name, sid) in enumerate(styles):
+            self.style_box.addItem(name, sid)
+            if prefer is not None and sid == prefer:
+                chosen = index
+            elif prefer is None and name == current:
+                chosen = index
+        if self.style_box.count():
+            self.style_box.setCurrentIndex(chosen)
+        self.style_box.blockSignals(False)
+
+    def _voice_changed(self) -> None:
+        self._fill_styles()
+        self._save_voice()
+
+    def _speaker_id(self) -> int:
+        speaker = self.style_box.currentData()
+        return SPEAKER if speaker is None else int(speaker)
+
+    def _save_voice(self, *_args: object) -> None:
+        save_settings(self._speaker_id(), self.slow_box.isChecked())
+
+    def _set_base_status(self, status: str) -> None:
+        if status == self._base_status:
+            return
+        self._base_status = status
+        self._status = status
+        self.status.setText(status)
+
+    def _set_status(self, status: str) -> None:
+        self._status = status
+        self.status.setText(status)
+
+    def on_screen(self, status: str, got: Readout) -> None:
+        if got.in_battle is not None:
+            if self._in_battle is not None and got.in_battle != self._in_battle:
+                self.history.separate()
+            self._in_battle = got.in_battle
+        self.history.set_battle(got.in_battle)
+        self._set_base_status(got.notice or status)
+        self.history.note([] if got.dialogue is None else got.dialogue, time.monotonic())
+        self.logs.update(self.history)
+        main = self.history.text()
+        sides = got.sides
+        if not main and got.loose and not sides:
+            main = "\n".join(got.loose)
+        show_main = bool(main) or not sides
+        self.dialogue_view.setVisible(show_main)
+        if show_main and self._replace(self.dialogue_view, main):
+            self._follow_live()
+        self._show_sides(sides)
+        if not show_main and self.side_views:
+            focus = QApplication.focusWidget()
+            if focus in (None, self.dialogue_view):
+                self.side_views[0].setFocus()
+        self._mark_focus()
+
+    def _active(self) -> QPlainTextEdit:
+        if self._focused in self._views() and self._focused.isVisible():
+            return self._focused
+        if self.dialogue_view.isVisible():
+            return self.dialogue_view
+        if self.side_views:
+            return self.side_views[0]
+        return self.dialogue_view
+
+    def _busy(self) -> bool:
+        return any(
+            worker is not None and worker.isRunning()
+            for worker in (self._player, self._recorder)
+        )
+
+    def _set_busy(self, busy: bool) -> None:
+        self.play_btn.setEnabled(not busy)
+        self.save_btn.setEnabled(not busy)
+
+    def _chosen_lines(self) -> tuple[QPlainTextEdit, bool, list[str]] | None:
+        view = self._active()
+        cursor = view.textCursor()
         raw = cursor.selectedText()
         auto = not raw.strip()
         if auto:
             cursor.select(QTextCursor.SelectionType.LineUnderCursor)
-            self.view.setTextCursor(cursor)
+            view.setTextCursor(cursor)
             raw = cursor.selectedText()
-        lines = spoken_lines(raw)
+        lines = playback_groups(raw)
         if not lines:
-            self._drop_auto_highlight(auto)
-            self.status.setText("Select the words to read.")
-            self._status = "Select the words to read."
+            self._drop_auto_highlight(auto, view)
+            self._set_status("Select the words to read.")
+            return None
+        return view, auto, lines
+
+    def play(self) -> None:
+        if self._busy():
             return
-        if self._player and self._player.isRunning():
+        chosen = self._chosen_lines()
+        if chosen is None:
             return
+        view, auto, lines = chosen
         self._clear_after_play = auto
-        self.play_btn.setEnabled(False)
-        self._player = Player(lines)
+        self._playing = view
+        self._set_busy(True)
+        self._player = Player(lines, self._speaker_id(), self.slow_box.isChecked())
         self._player.result.connect(self.on_played)
         self._player.start()
 
-    def _drop_auto_highlight(self, auto: bool) -> None:
+    def save_mp3(self) -> None:
+        if self._busy():
+            return
+        chosen = self._chosen_lines()
+        if chosen is None:
+            return
+        view, auto, lines = chosen
+        path, _selected = QFileDialog.getSaveFileName(
+            self,
+            "Save mp3",
+            save_start(load_settings().get("saveDir"), mp3_filename(lines)),
+            "MP3 (*.mp3)",
+        )
+        if not path or self._busy():
+            self._drop_auto_highlight(auto, view)
+            return
+        if Path(path).suffix.lower() != ".mp3":
+            path += ".mp3"
+        remember_save_dir(path)
+        self._clear_after_play = auto
+        self._playing = view
+        self._set_busy(True)
+        self._recorder = Recorder(lines, self._speaker_id(), self.slow_box.isChecked(), path)
+        self._recorder.result.connect(self.on_saved)
+        self._recorder.start()
+
+    def _drop_auto_highlight(self, auto: bool, view: QPlainTextEdit | None = None) -> None:
         if not auto:
             return
-        cursor = self.view.textCursor()
+        target = view or self._playing
+        if target is None:
+            return
+        cursor = target.textCursor()
         cursor.clearSelection()
-        self.view.setTextCursor(cursor)
+        target.setTextCursor(cursor)
 
-    def on_played(self, error: str) -> None:
-        self.play_btn.setEnabled(True)
+    def _finish_audio(self, error: str, done: str = "") -> None:
+        self._set_busy(False)
         self._drop_auto_highlight(self._clear_after_play)
         self._clear_after_play = False
-        if error:
-            self.status.setText(error)
-            self._status = error
+        self._playing = None
+        if error or done:
+            self._set_status(error or done)
+
+    def on_played(self, error: str) -> None:
+        self._finish_audio(error)
+
+    def on_saved(self, error: str) -> None:
+        self._finish_audio(error, "Saved the mp3.")
+
+    def _selection(self) -> tuple[str, str] | None:
+        view = self._active()
+        cursor = view.textCursor()
+        if not cursor.hasSelection():
+            return None
+        start = min(cursor.selectionStart(), cursor.selectionEnd())
+        end = max(cursor.selectionStart(), cursor.selectionEnd())
+        lines = []
+        block = view.document().findBlock(start)
+        while block.isValid() and block.position() < end:
+            lines.append(block.text())
+            block = block.next()
+        return card_from_lines(cursor.selectedText(), lines)
+
+    def make_card(self) -> None:
+        fields = self._selection()
+        if fields is None:
+            self._set_status("Select a word to make a card.")
+            return
+        reading, sentence = fields
+        dialog = CardDialog(reading, reading, sentence, self)
+        if dialog.exec():
+            self._set_status("Added the card.")
+
+    def export_history(self) -> None:
+        text = self.history.text()
+        if not text.strip():
+            self._set_status("No dialogue to export.")
+            return
+        path, _selected = QFileDialog.getSaveFileName(
+            self,
+            "Export dialogue",
+            str(Path.home() / "sameboy-dialogue.txt"),
+            "Text (*.txt)",
+        )
+        if not path:
+            return
+        Path(path).write_text(text + "\n", encoding="utf-8")
+        self._set_status("Exported the dialogue.")
 
     def closeEvent(self, event) -> None:
         self.reader.stop()
         self.reader.wait(1000)
+        self.logs.update(self.history)
         super().closeEvent(event)
 
 
@@ -488,6 +1489,369 @@ def self_test() -> None:
     under[4 * WIDTH + 4] = 0x7A
     under[4 * WIDTH + 5] = 0x7E
     assert speakable("\n".join(visible_lines(bytes(under)))) == "つつ\nは"
+    assert speakable("▶ポケモン　にげる") == "ポケモン　にげる"
+    assert utterance("やせいの　ポッポが　とびだしてきた！") == "やせいのポッポがとびだしてきた！"
+
+    def put_box(buf: bytearray, x: int, y: int, x2: int, y2: int) -> None:
+        buf[y * WIDTH + x] = 0x79
+        buf[y * WIDTH + x2] = 0x7B
+        buf[y2 * WIDTH + x] = 0x7D
+        buf[y2 * WIDTH + x2] = 0x7E
+        for col in range(x + 1, x2):
+            buf[y * WIDTH + col] = 0x7A
+            buf[y2 * WIDTH + col] = 0x7A
+        for row in range(y + 1, y2):
+            buf[row * WIDTH + x] = 0x7C
+            buf[row * WIDTH + x2] = 0x7C
+
+    # The fight menu covers the message box, corner included. The menu is not dialogue.
+    fight = bytearray(WIDTH * HEIGHT)
+    put_box(fight, 0, 12, 19, 17)
+    put_box(fight, 9, 12, 19, 17)
+    for index, code in enumerate((0xC0, 0xC0, 0xB6, 0xB3)):
+        fight[14 * WIDTH + 11 + index] = code
+    fight[16 * WIDTH + 10] = 0xED
+    fight[16 * WIDTH + 11] = 0x9C
+    got = readout(bytes(fight))
+    assert got.dialogue == [], got
+    assert got.sides == [["たたかう", "▶ホ"]], got.sides
+
+    # The mart list sits on the message box's top edge. The clerk's line stays.
+    shop = bytearray(WIDTH * HEIGHT)
+    put_box(shop, 0, 12, 19, 17)
+    put_box(shop, 4, 2, 19, 12)
+    greeting = (0xD5, 0xDF, 0xB8, 0xD8, 0x7F, 0xBA, 0xD7, 0xDE, 0xC6, 0xC5, 0xDF, 0xC3, 0x7F, 0xB8, 0xC0, 0xBB, 0xB2)
+    for index, code in enumerate(greeting):
+        shop[14 * WIDTH + 1 + index] = code
+    shop[13 * WIDTH + 6] = 0xE5
+    shop[13 * WIDTH + 15] = 0xE5
+    shop[4 * WIDTH + 6] = 0xA1
+    got = readout(bytes(shop))
+    assert got.dialogue == ["ゆっくり　ごらんになって　ください"], got.dialogue
+    assert got.sides == [["モ"]], got.sides
+
+    # The move list starts at row 8. The type box shares its right edge. Neither is dialogue.
+    moves = bytearray(WIDTH * HEIGHT)
+    put_box(moves, 0, 8, 9, 17)
+    put_box(moves, 9, 12, 19, 17)
+    moves[10 * WIDTH + 2] = 0xC0
+    moves[14 * WIDTH + 11] = 0x80
+    got = readout(bytes(moves))
+    assert got.dialogue is None, got
+    assert got.sides == [["た"], ["ア"]], got.sides
+
+    speech = bytearray(WIDTH * HEIGHT)
+    put_box(speech, 0, 12, 19, 17)
+    speech[14 * WIDTH + 1] = 0xB1
+    got = readout(bytes(speech))
+    assert got.dialogue == ["あ"], got
+    assert got.sides == []
+
+    history = DialogueHistory()
+    history.note(["か"], 0.0)
+    history.note(["が"], 0.2)
+    history.note(["がつ"], 0.4)
+    history.note(["がつ"], 0.6)
+    assert history.text() == "がつ", history.text()
+    history.note(["がつ", "つぎ"], 0.8)
+    history.note(["がつ", "つぎ"], 1.0)
+    history.note([], 1.2)
+    history.note(["つぎのページ"], 1.6)
+    assert history.text() == "がつ\nつぎ\nつぎのページ", history.text()
+    history.note(["つぎのページ"], 1.8)
+    history.note([], 2.0)
+    history.note(["あたらしい"], 3.2)
+    assert history.text() == "がつ\nつぎ\nつぎのページ\n\nあたらしい", history.text()
+
+    scrolled = DialogueHistory()
+    scrolled.note(["うえ", "した"], 0.0)
+    scrolled.note(["うえ", "した"], 0.2)
+    scrolled.note(["した", "つづき"], 0.4)
+    scrolled.note(["した", "つづき"], 0.6)
+    assert scrolled.text() == "うえ\nした\nつづき", scrolled.text()
+
+    # The box scrolls through a broken frame. The line that stays is kept once.
+    sign = DialogueHistory()
+    sign_pages = [
+        ["……　おとくな　けいじばん！", "とにかく　ポケモンを　つかまえて"],
+        ["とにかく　ポケモンを　つかまえて", "ドンドン　ふやそう！"],
+        ["ドンドン　ふやそう！", "トレーナーとの　しょうぶも"],
+        ["トレーナーとの　しょうぶも", "たくさん　もってると　ゆうり！"],
+    ]
+    moment = 0.0
+    for index, page in enumerate(sign_pages):
+        if index:
+            sign.note(["くずれた"], moment)
+            moment += 0.2
+        sign.note(page, moment)
+        moment += 0.2
+        sign.note(page, moment)
+        moment += 0.2
+    assert sign.text().splitlines() == [
+        "……　おとくな　けいじばん！",
+        "とにかく　ポケモンを　つかまえて",
+        "ドンドン　ふやそう！",
+        "トレーナーとの　しょうぶも",
+        "たくさん　もってると　ゆうり！",
+    ], sign.text()
+
+    blinked = DialogueHistory()
+    blinked.note(["そのまま"], 0.0)
+    blinked.note(["そのまま"], 0.2)
+    blinked.note([], 0.4)
+    blinked.note(["そのまま"], 0.6)
+    assert blinked.text() == "そのまま", blinked.text()
+
+    skipped = DialogueHistory()
+    skipped.note(["とちゅう"], 0.0)
+    skipped.note(["おわり"], 0.2)
+    assert skipped.text() == "おわり", skipped.text()
+
+    # The mart list covers the message box before the line can sit still.
+    mart = DialogueHistory()
+    mart.note(["ゆっくり　ごらんになって　ください"], 0.0)
+    mart.note([], 0.2)
+    assert mart.text() == "ゆっくり　ごらんになって　ください", mart.text()
+    mart.note([], 0.4)
+    assert mart.text() == "ゆっくり　ごらんになって　ください", mart.text()
+    partial = DialogueHistory()
+    partial.note(["ゆっく"], 0.0)
+    partial.note(["ゆっく"], 0.2)
+    partial.note(["ゆっくり　ごらんになって　ください"], 0.4)
+    partial.note([], 0.6)
+    assert partial.text() == "ゆっくり　ごらんになって　ください", partial.text()
+    junk = DialogueHistory()
+    junk.note(["ほんぶん"], 0.0)
+    junk.note(["ほんぶん"], 0.2)
+    junk.note(["くずれた"], 0.4)
+    junk.note([], 0.6)
+    assert junk.text() == "ほんぶん", junk.text()
+
+    held = DialogueHistory()
+    held.note(readout(bytes(fight)).dialogue or [], 0.0)
+    held.note(readout(bytes(fight)).dialogue or [], 0.2)
+    assert held.text() == ""
+
+    kept = DialogueHistory()
+    kept.note(["たたかう"], 0.0)
+    kept.note(["たたかう"], 0.2)
+    kept.note([], 0.4)
+    kept._empty_since = 0.0
+    kept.note(["けいじばん"], SPEECH_GAP + 1)
+    assert kept.text() == "たたかう\n\nけいじばん", kept.text()
+    assert kept.live_offset() == kept.text().index("けいじばん"), kept.live_offset()
+    kept.note(["けいじばん", "つぎ"], SPEECH_GAP + 1.2)
+    assert kept.live_offset() == kept.text().index("けいじばん"), kept.live_offset()
+
+    place = DialogueHistory()
+    place.note(["けいじばん"], 0.0)
+    place.note(["けいじばん"], 0.2)
+    place.separate()
+    place.note(["けいじばん"], 0.4)
+    place.note(["やせいの　ポッポが"], 0.6)
+    place.note(["やせいの　ポッポが"], 0.8)
+    assert place.text() == "けいじばん\n\nやせいの　ポッポが", place.text()
+
+    cleared = DialogueHistory()
+    cleared.note(["けいじばん"], 0.0)
+    cleared.note(["けいじばん"], 0.2)
+    cleared.separate()
+    cleared.note([], 0.4)
+    cleared.note([], 0.6)
+    cleared.note(["ポッポ"], 0.8)
+    cleared.note(["ポッポ"], 1.0)
+    assert cleared.text() == "けいじばん\n\nポッポ", cleared.text()
+
+    split = DialogueHistory()
+    split.set_battle(False)
+    split.note(["けいじばん"], 0.0)
+    split.note(["けいじばん"], 0.2)
+    split.separate()
+    split.set_battle(True)
+    split.note(["やせいの　ポッポが"], 0.4)
+    split.note(["やせいの　ポッポが"], 0.6)
+    over, over_open = split.logged(False)
+    battle, battle_open = split.logged(True)
+    assert over == [["けいじばん"]] and not over_open, (over, over_open)
+    assert battle == [["やせいの　ポッポが"]] and battle_open, (battle, battle_open)
+    assert split.text() == "けいじばん\n\nやせいの　ポッポが", split.text()
+
+    # The fight flag flipped while the line was still growing. It stays overworld.
+    growing = DialogueHistory()
+    growing.set_battle(False)
+    growing.note(["やせい"], 0.0)
+    growing.note(["やせい"], 0.2)
+    growing.separate()
+    growing.set_battle(True)
+    growing.note(["やせいの"], 0.4)
+    growing.note(["やせいの"], 0.6)
+    assert growing.logged(False) == ([["やせいの"]], True), growing.logged(False)
+    assert growing.logged(True) == ([], False), growing.logged(True)
+    growing.note(["ポッポが"], 0.8)
+    growing.note(["ポッポが"], 1.0)
+    assert growing.logged(False) == ([["やせいの"]], False), growing.logged(False)
+    assert growing.logged(True) == ([["ポッポが"]], True), growing.logged(True)
+
+    long = DialogueHistory()
+    long.set_battle(False)
+    moment = 0.0
+    for index in range(70):
+        page = [f"ぎょう{index}"]
+        long.note(page, moment)
+        moment += 0.2
+        long.note(page, moment)
+        moment += 0.2
+    assert "ぎょう0" not in long.text()
+    kept, _open = long.logged(False)
+    flat = [line for speech in kept for line in speech]
+    assert flat[0] == "ぎょう0" and flat[-1] == "ぎょう69", flat[0] + " " + flat[-1]
+
+    with tempfile.TemporaryDirectory() as folder:
+        folder_path = Path(folder)
+        logs = PlayLogs(folder_path)
+        logs.update(split)
+        assert (folder_path / "overworld.txt").read_text(encoding="utf-8") == "けいじばん\n\n"
+        assert (folder_path / "battle.txt").read_text(encoding="utf-8") == "やせいの　ポッポが\n"
+        # The same open battle line is already on screen after a restart.
+        again = PlayLogs(folder_path)
+        resumed = DialogueHistory()
+        resumed.set_battle(True)
+        resumed.note(["やせいの　ポッポが"], 0.0)
+        resumed.note(["やせいの　ポッポが"], 0.2)
+        again.update(resumed)
+        assert (folder_path / "battle.txt").read_text(encoding="utf-8") == "やせいの　ポッポが\n"
+        assert (folder_path / "overworld.txt").read_text(encoding="utf-8") == "けいじばん\n\n"
+        resumed.note(["やせいの　ポッポが　とびだした"], 0.4)
+        resumed.note(["やせいの　ポッポが　とびだした"], 0.6)
+        again.update(resumed)
+        assert (folder_path / "battle.txt").read_text(encoding="utf-8") == (
+            "やせいの　ポッポが　とびだした\n"
+        )
+        # A scroll after restart keeps the line that had already left the box.
+        open_page = DialogueHistory()
+        open_page.set_battle(False)
+        open_page.note(["うえ", "した"], 0.0)
+        open_page.note(["うえ", "した"], 0.2)
+        fresh = PlayLogs(Path(folder) / "scroll")
+        fresh.update(open_page)
+        continued = DialogueHistory()
+        continued.set_battle(False)
+        continued.note(["した", "つづき"], 0.0)
+        continued.note(["した", "つづき"], 0.2)
+        PlayLogs(Path(folder) / "scroll").update(continued)
+        assert (Path(folder) / "scroll" / "overworld.txt").read_text(encoding="utf-8") == (
+            "うえ\nした\nつづき\n"
+        )
+        # A finished speech is closed, so the same line seen again is kept again.
+        closed = PlayLogs(folder_path)
+        repeat = DialogueHistory()
+        repeat.set_battle(False)
+        repeat.note(["けいじばん"], 0.0)
+        repeat.note(["けいじばん"], 0.2)
+        closed.update(repeat)
+        assert (folder_path / "overworld.txt").read_text(encoding="utf-8") == (
+            "けいじばん\n\nけいじばん\n"
+        )
+
+    assert utterance("やせいの　ポッポが", slow=True) == "やせいの　ポッポが"
+    assert playback_groups("ヒトカゲの\nすばやさが　さがった！") == [
+        "ヒトカゲのすばやさが　さがった！"
+    ]
+    assert utterance(playback_groups("ヒトカゲの\nすばやさが　さがった！")[0]) == (
+        "ヒトカゲのすばやさがさがった！"
+    )
+    assert playback_groups("とびだしてきた！\nヒトカゲの\nすばやさが　さがった！") == [
+        "とびだしてきた！",
+        "ヒトカゲのすばやさが　さがった！",
+    ]
+    assert playback_groups("けいじばん\n\nポケモンを　えらんで　ください") == [
+        "けいじばん",
+        "ポケモンを　えらんで　ください",
+    ]
+    assert card_from_lines("▶ポケモンを　えらんで", ["ポケモンを　えらんで　ください"]) == (
+        "ポケモンをえらんで",
+        "ポケモンをえらんでください",
+    )
+    assert anki_query_reading("さいしょ") == (
+        'deck:"ポケモンブルー (gen 1)" note:Pokemon Reading:"さいしょ"'
+    )
+
+    party = bytearray(WIDTH * HEIGHT)
+    put_box(party, 0, 12, 19, 17)
+    party[0 * WIDTH + 11] = 0x62
+    party[0 * WIDTH + 18] = 0x6C
+    party[1 * WIDTH + 3] = 0x84
+    party[1 * WIDTH + 8] = 0x6E
+    party[1 * WIDTH + 9] = 0xFA
+    assert choosing_pokemon(bytes(party))
+    enemy = bytearray(WIDTH * HEIGHT)
+    put_box(enemy, 0, 12, 19, 17)
+    enemy[1 * WIDTH + 4] = 0x6E
+    enemy[1 * WIDTH + 5] = 0xFB
+    enemy[2 * WIDTH + 2] = 0x62
+    enemy[2 * WIDTH + 10] = 0x6C
+    assert not choosing_pokemon(bytes(enemy))
+    assert not choosing_pokemon(bytes(fight))
+
+    # Accept opens とりかえる / つよさをみる / キャンセル over the prompt.
+    # The message box is covered, then the same line is printed again.
+    menu = bytearray(WIDTH * HEIGHT)
+    put_box(menu, 0, 12, 19, 17)
+    put_box(menu, 11, 11, 19, 17)
+    for index, code in enumerate((0xC4, 0xD8, 0xB6, 0xB4, 0xD9)):
+        menu[12 * WIDTH + 13 + index] = code
+    covered = readout(bytes(menu))
+    assert covered.dialogue is None, covered
+    assert speakable("\n".join(covered.sides[0])) == "とりかえる", covered.sides
+
+    held_prompt = DialogueHistory()
+    prompt = ["ポケモンを　えらんで　ください"]
+    held_prompt.note(["けいじばん"], 0.0)
+    held_prompt.note(["けいじばん"], 0.2)
+    held_prompt.note([], 1.0)
+    held_prompt.note([], 1.2)
+    held_prompt.note(prompt, 2.0)
+    held_prompt.note(prompt, 2.2)
+    held_prompt.note([], 10.0)
+    held_prompt.note([], 10.2)
+    held_prompt.note(prompt, 12.0)
+    held_prompt.note([], 13.0)
+    held_prompt.note([], 13.2)
+    held_prompt.note(prompt, 15.0)
+    assert held_prompt.text() == "けいじばん\n\nポケモンを　えらんで　ください", held_prompt.text()
+
+    def tone(nframes: int, rate: int = 1000) -> bytes:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as dst:
+            dst.setnchannels(1)
+            dst.setsampwidth(2)
+            dst.setframerate(rate)
+            dst.writeframes(b"\x01\x00" * nframes)
+        return buf.getvalue()
+
+    joined = join_wavs([tone(100), tone(50)])
+    with wave.open(io.BytesIO(joined)) as src:
+        assert abs(src.getnframes() - 150 - round(LINE_GAP * 1000)) == 0
+    with wave.open(io.BytesIO(join_wavs([tone(100)]))) as src:
+        assert src.getnframes() == 100
+    assert mp3_filename(["ヒトカゲのすばやさが　さがった！"]) == "ヒトカゲのすばやさがさがった！.mp3"
+    assert save_start(None, "a.mp3") == str(Path.home() / "a.mp3")
+    assert save_start("/no/such/sameboy-dir", "a.mp3") == str(Path.home() / "a.mp3")
+    assert save_start(str(Path.home()), "a.mp3") == str(Path.home() / "a.mp3")
+    encoded = encode_mp3(tone(1000))
+    with tempfile.NamedTemporaryFile(prefix="sameboy-text-", suffix=".mp3") as handle:
+        handle.write(encoded)
+        handle.flush()
+        probed = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "csv=p=0", handle.name,
+            ],
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+    assert 0.9 < float(probed.stdout) < 1.3, probed.stdout
     print("ok")
 
 
