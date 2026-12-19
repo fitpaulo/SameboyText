@@ -974,7 +974,7 @@ class CardDialog(QDialog):
         self.part = QComboBox()
         self.part.setEditable(True)
         self.part.addItems(
-            ["", "noun", "verb", "い-adjective", "な-adjective", "adverb", "particle", "auxiliary", "expression"]
+            ["", "noun", "verb", "い-adjective", "な-adjective", "adverb", "particle", "auxiliary", "expression", "conjunction", "interjection"]
         )
         self.part.setCurrentText("")
         self.meaning = QLineEdit()
