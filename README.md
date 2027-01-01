@@ -15,23 +15,26 @@ The game keeps the screen’s letters in memory as kana codes. This reads that t
 - The menu arrow on the map is a sprite, so it is not one of these letters. In a battle the arrow is a tile, and it is shown. It is left out of the words that are spoken. The window does not follow the game cursor. Click the line you want.
 - Highlight some words and press **Play selection** to hear them. With nothing highlighted, Play reads the line under the cursor in the box you clicked, and then clears that highlight. The cursor rests on the newest dialogue line until you click another. A highlight you dragged stays.
 - Several lines are spoken one at a time, with a short gap. A highlight that crosses a line break is spoken as one stretch when there is no punctuation there, as in ヒトカゲの / すばやさが　さがった！ A blank line, or punctuation, keeps the gap. The blank between words is spacing, and it is left out of what is spoken. **Slow** leaves those blanks in, so the speech pauses between words. Nothing is spoken on its own. **Save mp3** writes that same speech to an mp3 file. The gap between stretches is silence in the file. A wav of the same speech shows a length of zero on Preply, so the saved file is an mp3. The next save opens in the folder used last time.
-- The two dropdowns are the VOICEVOX speaker and the style. Play uses the one that is selected. No.7, ノーマル, is the one it starts on. The voice, Slow, and the last save folder are remembered in `~/.config/sameboy-text/settings.json`.
+- The two dropdowns are the VOICEVOX speaker and the style. Play uses the one that is selected. No.7, ノーマル, is the one it starts on. The voice, Slow, and the last save folder are remembered in `~/.config/sameboy-text/settings.json`. If that file is unreadable or a value is the wrong type, the window starts on the defaults and says so in the status line.
 - **Card** sends a highlighted word to the ポケモンブルー (gen 1) deck in Anki. The reading is the kana you highlighted, the word starts as that kana, and the sentence is the line it sits on. Part of speech, meaning, and notes are left for you to fill in. Anki has to be open. Anki already reads the reading aloud, so the card has no sound file. **Export** saves the dialogue history as a text file.
 - On the screen where you choose a Pokémon, the status line says so. The names, levels, and HP are written on the game screen and are not read. The box’s line stays in the dialogue.
 - Wait until a dialogue box finishes typing. Playing early reads the half-written line. A page is kept once it has settled and then leaves the box. A line the box closes on is kept as well. A menu that covers the box does not count as the line leaving, so the same line is not kept again.
 
-The main dialogue is also written to two files beside this program: `logs/overworld.txt` and `logs/battle.txt`. A speech goes into the battle file while a fight is going on, and into the overworld file the rest of the time. A line that is still being typed stays in the file where it started. The files keep every settled speech, including after the window is closed and opened again, with a blank line between speeches. The window still shows the recent lines.
+The main dialogue is also written to two files under the XDG state directory, `$XDG_STATE_HOME/sameboy-text/` or `~/.local/state/sameboy-text/` when that variable is unset: `overworld.txt` and `battle.txt`. A speech goes into the battle file while a fight is going on, and into the overworld file the rest of the time. A line that is still being typed stays in the file where it started. The files keep every settled speech, including after the window is closed and opened again, with a blank line between speeches. The window still shows the recent lines. If older logs sit in `logs/` beside this program, they are copied into the state directory the first time they are needed. A log that cannot be read or written is reported in the status line.
 
-Launch it from Meta+P as **SameBoy text**, or run `./watch.py`.
+Run `sameboy-text` after installing the package, or `./watch.py`. Self-tests: `python3 watch.py --self-test`.
 
 ## What it needs
 
 - RetroArch, with the SameBoy core, and a Japanese Generation I game. The letter table is Pokémon Blue’s.
-- RetroArch’s network command port, UDP `55355` on this machine. `READ_CORE_MEMORY` is how the tile map is read. The port also accepts other commands. On this machine it is turned on by `/usr/local/bin/retroarch`, which starts `/usr/bin/retroarch` with `~/.config/retroarch/sameboy-text.cfg`. A RetroArch that is already open does not listen until it is quit and opened again.
-- Python 3 and PyQt6.
+- RetroArch’s network command interface. In `retroarch.cfg`, set `network_cmd_enable = "true"` and `network_cmd_port = "55355"`. `READ_CORE_MEMORY` is how the tile map is read. The port also accepts other commands. A RetroArch that is already open does not listen until it is quit and opened again.
+- Python 3.10 or later, and PyQt6. From this folder, `pip install .` installs both the library and the `sameboy-text` command. `pip install PyQt6` is enough to run `./watch.py`.
 - The VOICEVOX engine on `127.0.0.1:50021`. Play uses No.7, speaker 29.
-- `pw-play`, to play the wav VOICEVOX returns. `ffmpeg`, to save that speech as an mp3.
+- Anki, with the AnkiConnect add-on, listening on `127.0.0.1:8765`. Anki has to be open to make a card.
+- PipeWire’s `pw-play`, to play the wav VOICEVOX returns. `ffmpeg`, to save that speech as an mp3. `ffprobe`, from the same ffmpeg package, is used by `--self-test`.
 - A Japanese monospace font. The window asks for WenQuanYi Zen Hei Mono.
+
+One machine starts RetroArch from `/usr/local/bin/retroarch`, which launches `/usr/bin/retroarch` with `~/.config/retroarch/sameboy-text.cfg`, and opens this window from Meta+P as **SameBoy text**. That launcher is optional.
 
 ## Roadmap
 
