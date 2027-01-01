@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from typing import NamedTuple
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QEvent, QTimer, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QFont, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
@@ -44,6 +44,11 @@ WIDTH = 20
 HEIGHT = 18
 SPEAKER = 29
 ENGINE = "http://127.0.0.1:50021"
+YOMITAN = "http://127.0.0.1:19633"
+YOMITAN_DOWN = (
+    "Yomitan is not answering. Open the browser with Yomitan, "
+    "and enable the Yomitan API."
+)
 APP_ID = "sameboy-text"
 CONFIG = Path.home() / ".config" / APP_ID / "settings.json"
 LEGACY_LOG_DIR = Path(__file__).resolve().parent / "logs"
@@ -59,6 +64,9 @@ LINE_GAP = 0.45
 SPEECH_GAP = 0.8
 # The same page coming back after this long is a new speech, not a menu.
 MENU_GAP = 5.0
+# Yomitan's scanning parser looks this far ahead of the click.
+SCAN_LENGTH = 16
+LOOKUP_BREAKS = " 　\t\r\n\u2029。！？…．．，、・「」『』（）()[]【】!?.,"
 
 # Tile indexes from the Japanese Gen 1 font. Marks sit on the row above.
 CHAR = {
@@ -1000,7 +1008,7 @@ class Recorder(QThread):
 
 
 def default_settings() -> dict:
-    return {"speaker": SPEAKER, "slow": False}
+    return {"speaker": SPEAKER, "slow": False, "yomitanUrl": YOMITAN}
 
 
 def _valid_speaker(value: object) -> bool:
@@ -1038,8 +1046,13 @@ def read_settings(path: Path | None = None) -> tuple[dict, str]:
             settings["saveDir"] = data["saveDir"]
         else:
             ignored.append("saveDir")
+    if "yomitanUrl" in data:
+        if _valid_yomitan_url(data["yomitanUrl"]):
+            settings["yomitanUrl"] = str(data["yomitanUrl"]).strip().rstrip("/")
+        else:
+            ignored.append("yomitanUrl")
     for key, value in data.items():
-        if key not in ("speaker", "slow", "saveDir"):
+        if key not in ("speaker", "slow", "saveDir", "yomitanUrl"):
             settings[key] = value
     warning = ""
     if ignored:
@@ -1161,8 +1174,419 @@ def anki(action: str, **params: object) -> object:
     return body.get("result")
 
 
+def _valid_yomitan_url(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    return text.startswith("http://") or text.startswith("https://")
+
+
+def yomitan_url(settings: dict | None = None) -> str:
+    data = load_settings() if settings is None else settings
+    url = data.get("yomitanUrl", YOMITAN)
+    if _valid_yomitan_url(url):
+        return str(url).strip().rstrip("/")
+    return YOMITAN
+
+
+def yomitan(path: str, body: object | None = None, url: str | None = None) -> object:
+    base = (url or yomitan_url()).rstrip("/")
+    payload = b"{}" if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(
+        base + "/" + path.lstrip("/"),
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as reply:
+            return json.loads(reply.read().decode())
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+        raise ConnectionError(YOMITAN_DOWN) from error
+
+
+def clean_lookup_text(text: str) -> str:
+    skip = f"{BOX}{CURSORS}{LOOKUP_BREAKS}"
+    return "".join(ch for ch in text.replace("\u2029", "") if ch not in skip)
+
+
+def _lookup_boundary(ch: str) -> bool:
+    return ch in LOOKUP_BREAKS or ch in BOX or ch in CURSORS
+
+
+def lookup_span(text: str, index: int) -> tuple[int, int]:
+    if not text:
+        return 0, 0
+    if index >= len(text):
+        index = len(text) - 1
+    if index < 0:
+        index = 0
+    if _lookup_boundary(text[index]):
+        if index > 0 and not _lookup_boundary(text[index - 1]):
+            index -= 1
+        else:
+            return index, index
+    start = index
+    while start > 0 and not _lookup_boundary(text[start - 1]):
+        start -= 1
+    end = index + 1
+    while end < len(text) and not _lookup_boundary(text[end]):
+        end += 1
+    return start, end
+
+
+def lookup_term_at(text: str, index: int) -> str:
+    start, end = lookup_span(text, index)
+    return clean_lookup_text(text[start:end])
+
+
+def scan_from(text: str, index: int) -> str:
+    if not text:
+        return ""
+    if index >= len(text):
+        index = max(0, len(text) - 1)
+    if index < 0:
+        index = 0
+    chunk = text[index : index + SCAN_LENGTH].split("\n", 1)[0]
+    return lookup_term_at(chunk, 0) or clean_lookup_text(chunk)
+
+
+def tokens_from_tokenize(data: object) -> list[str]:
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list) or not data:
+        return []
+    first = data[0]
+    if not isinstance(first, dict):
+        return []
+    content = first.get("content")
+    if not isinstance(content, list):
+        return []
+    tokens: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            tokens.append(item)
+        elif isinstance(item, dict) and isinstance(item.get("text"), str):
+            tokens.append(item["text"])
+        elif isinstance(item, list):
+            parts = []
+            for part in item:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+                elif isinstance(part, str):
+                    parts.append(part)
+            tokens.append("".join(parts))
+    return tokens
+
+
+def token_at(tokens: list[str], text: str, index: int) -> str:
+    if not tokens:
+        return ""
+    joined = "".join(tokens)
+    if joined != text and clean_lookup_text(joined) != clean_lookup_text(text):
+        # Token text can drop or keep spacing. Fall back when it cannot be lined up.
+        if not text.startswith(joined) and joined not in text:
+            return ""
+    pos = 0
+    if index >= len(text):
+        index = max(0, len(text) - 1)
+    for token in tokens:
+        nxt = pos + len(token)
+        if pos <= index < nxt or (index == len(text) and nxt == len(joined)):
+            return clean_lookup_text(token)
+        pos = nxt
+    return ""
+
+
+def _plain_text(node: object) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, (int, float)) and not isinstance(node, bool):
+        return str(node)
+    if isinstance(node, list):
+        return "".join(_plain_text(item) for item in node)
+    if not isinstance(node, dict):
+        return ""
+    if node.get("tag") == "rt":
+        return ""
+    if "content" in node:
+        return _plain_text(node.get("content"))
+    if "text" in node:
+        return _plain_text(node.get("text"))
+    return ""
+
+
+def _glossary_items(node: object) -> list[str]:
+    found: list[str] = []
+    if isinstance(node, list):
+        for item in node:
+            found.extend(_glossary_items(item))
+        return found
+    if not isinstance(node, dict):
+        return found
+    data = node.get("data")
+    if isinstance(data, dict) and data.get("content") == "glossary":
+        content = node.get("content")
+        items = content if isinstance(content, list) else [content]
+        for item in items:
+            text = _plain_text(item).strip()
+            if text:
+                found.append(text)
+        return found
+    if "content" in node:
+        found.extend(_glossary_items(node.get("content")))
+    return found
+
+
+def _glosses_from(node: object) -> list[str]:
+    if isinstance(node, str):
+        text = node.strip()
+        return [text] if text else []
+    if isinstance(node, list):
+        glosses: list[str] = []
+        for item in node:
+            glosses.extend(_glosses_from(item))
+        return glosses
+    if not isinstance(node, dict):
+        return []
+    glossary = node.get("glossary")
+    if isinstance(glossary, list):
+        return [str(item).strip() for item in glossary if str(item).strip()]
+    if isinstance(glossary, str) and glossary.strip():
+        return [glossary.strip()]
+    if "entries" in node:
+        return _glosses_from(node.get("entries"))
+    found = _glossary_items(node)
+    if found:
+        return found
+    text = _plain_text(node).strip()
+    return [text] if text else []
+
+
+def _tag_names(tags: object) -> list[str]:
+    names: list[str] = []
+    if isinstance(tags, str) and tags.strip():
+        return [tags.strip()]
+    if not isinstance(tags, list):
+        return names
+    for tag in tags:
+        if isinstance(tag, str) and tag.strip():
+            names.append(tag.strip())
+        elif isinstance(tag, dict):
+            name = tag.get("name")
+            if isinstance(name, str) and name.strip() and name.strip() not in names:
+                names.append(name.strip())
+    return names
+
+
+def _frequency_labels(freqs: object) -> list[str]:
+    labels: list[str] = []
+    if not isinstance(freqs, list):
+        return labels
+    for item in freqs:
+        if isinstance(item, str) and item.strip():
+            labels.append(item.strip())
+        elif isinstance(item, dict):
+            display = item.get("displayValue")
+            if isinstance(display, str) and display.strip():
+                labels.append(display.strip())
+            elif item.get("frequency") is not None:
+                labels.append(str(item["frequency"]))
+    return labels
+
+
+class LookupHit(NamedTuple):
+    term: str
+    reading: str
+    dictionary: str
+    glosses: list[str]
+    tags: list[str]
+    frequencies: list[str]
+
+
+def _parse_dictionary_entry(entry: object) -> LookupHit | None:
+    if not isinstance(entry, dict):
+        if isinstance(entry, str) and entry.strip():
+            return LookupHit(entry.strip(), "", "", [entry.strip()], [], [])
+        return None
+    term = ""
+    reading = ""
+    tags: list[str] = []
+    headwords = entry.get("headwords")
+    if isinstance(headwords, list) and headwords:
+        head = headwords[0] if isinstance(headwords[0], dict) else {}
+        if isinstance(head, dict):
+            if isinstance(head.get("term"), str):
+                term = head["term"]
+            if isinstance(head.get("reading"), str):
+                reading = head["reading"]
+            tags.extend(_tag_names(head.get("tags")))
+    if not term and isinstance(entry.get("term"), str):
+        term = entry["term"]
+    if not reading and isinstance(entry.get("reading"), str):
+        reading = entry["reading"]
+    dictionary = ""
+    glosses: list[str] = []
+    definitions = entry.get("definitions")
+    if isinstance(definitions, list):
+        for definition in definitions:
+            if isinstance(definition, dict):
+                if not dictionary:
+                    name = definition.get("dictionaryAlias") or definition.get("dictionary")
+                    if isinstance(name, str):
+                        dictionary = name
+                tags.extend(name for name in _tag_names(definition.get("tags")) if name not in tags)
+            glosses.extend(_glosses_from(definition))
+    elif definitions is not None:
+        glosses.extend(_glosses_from(definitions))
+    if not glosses:
+        glosses.extend(_glosses_from(entry.get("glossary")))
+    if not dictionary:
+        name = entry.get("dictionaryAlias") or entry.get("dictionary")
+        if isinstance(name, str):
+            dictionary = name
+    tags.extend(name for name in _tag_names(entry.get("tags")) if name not in tags)
+    frequencies = _frequency_labels(entry.get("frequencies"))
+    if not term and not glosses:
+        return None
+    return LookupHit(term, reading, dictionary, glosses, tags, frequencies)
+
+
+def parse_term_entries(data: object) -> list[LookupHit]:
+    if isinstance(data, list):
+        hits: list[LookupHit] = []
+        for item in data:
+            hits.extend(parse_term_entries(item))
+        return hits
+    if not isinstance(data, dict):
+        return []
+    entries = data.get("dictionaryEntries")
+    if entries is None and ("headwords" in data or "definitions" in data or "term" in data):
+        hit = _parse_dictionary_entry(data)
+        return [hit] if hit is not None else []
+    if not isinstance(entries, list):
+        return []
+    hits = []
+    for entry in entries:
+        hit = _parse_dictionary_entry(entry)
+        if hit is not None:
+            hits.append(hit)
+    return hits
+
+
+def format_lookup(query: str, hits: list[LookupHit]) -> str:
+    if not hits:
+        return f"No definition for {query}." if query else "Click a word to look it up."
+    blocks = []
+    for hit in hits:
+        head = hit.term or query
+        if hit.reading and hit.reading != head:
+            head = f"{head}  {hit.reading}"
+        lines = [head]
+        meta = [part for part in (hit.dictionary, " ".join(hit.tags), " ".join(hit.frequencies)) if part]
+        if meta:
+            lines.append(" · ".join(meta))
+        lines.extend(hit.glosses)
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def lookup_candidates(line: str, index: int, selected: str, url: str) -> list[str]:
+    chosen = clean_lookup_text(selected)
+    if chosen:
+        return [chosen]
+    terms: list[str] = []
+    try:
+        parsed = yomitan(
+            "tokenize",
+            {"text": line, "scanLength": SCAN_LENGTH, "parser": "scanning-parser"},
+            url,
+        )
+        token = token_at(tokens_from_tokenize(parsed), line, index)
+        if token:
+            terms.append(token)
+    except ConnectionError:
+        raise
+    except Exception:
+        pass
+    local = lookup_term_at(line, index)
+    if local:
+        terms.append(local)
+    scanned = scan_from(line, index)
+    if scanned:
+        terms.append(scanned)
+    seen: list[str] = []
+    for term in terms:
+        if term and term not in seen:
+            seen.append(term)
+    return seen
+
+
+def lookup_word(line: str, index: int, selected: str, sentence: str, url: str) -> dict:
+    terms = lookup_candidates(line, index, selected, url)
+    hits: list[LookupHit] = []
+    query = terms[0] if terms else ""
+    for term in terms:
+        data = yomitan("termEntries", {"term": term}, url)
+        hits = parse_term_entries(data)
+        query = term
+        if hits:
+            break
+    first = hits[0] if hits else None
+    return {
+        "query": query,
+        "term": (first.term if first and first.term else query),
+        "reading": (first.reading if first and first.reading else query),
+        "gloss": (first.glosses[0] if first and first.glosses else ""),
+        "sentence": sentence,
+        "text": format_lookup(query, hits),
+        "found": bool(hits),
+    }
+
+
+class Lookup(QThread):
+    result = pyqtSignal(int, str, object)
+
+    def __init__(
+        self,
+        generation: int,
+        line: str,
+        index: int,
+        selected: str,
+        sentence: str,
+        url: str,
+    ) -> None:
+        super().__init__()
+        self._generation = generation
+        self._line = line
+        self._index = index
+        self._selected = selected
+        self._sentence = sentence
+        self._url = url
+
+    def run(self) -> None:
+        try:
+            payload = lookup_word(
+                self._line, self._index, self._selected, self._sentence, self._url
+            )
+            self.result.emit(self._generation, "", payload)
+        except Exception as error:
+            self.result.emit(self._generation, str(error), None)
+
+
 class CardDialog(QDialog):
-    def __init__(self, word: str, reading: str, sentence: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        word: str,
+        reading: str,
+        sentence: str,
+        parent: QWidget | None = None,
+        meaning: str = "",
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Anki card")
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
@@ -1176,7 +1600,7 @@ class CardDialog(QDialog):
             ["", "noun", "verb", "い-adjective", "な-adjective", "adverb", "particle", "auxiliary", "expression", "conjunction", "interjection"]
         )
         self.part.setCurrentText("")
-        self.meaning = QLineEdit()
+        self.meaning = QLineEdit(meaning)
         self.sentence = QLineEdit(sentence)
         self.notes = QPlainTextEdit()
         self.notes.setFixedHeight(72)
@@ -1245,11 +1669,15 @@ class Window(QWidget):
         super().__init__()
         self.setWindowTitle("SameBoy text")
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.resize(520, 560)
+        self.resize(520, 740)
         self._status = ""
         self._base_status = ""
         self._player: Player | None = None
         self._recorder: Recorder | None = None
+        self._lookup_worker: Lookup | None = None
+        self._lookups: list[Lookup] = []
+        self._lookup_generation = 0
+        self._lookup: dict | None = None
         self._clear_after_play = False
         self._playing: QPlainTextEdit | None = None
         self._focused: QPlainTextEdit | None = None
@@ -1258,6 +1686,7 @@ class Window(QWidget):
         self.logs = PlayLogs(resolve_log_dir())
         self.side_views: list[QPlainTextEdit] = []
         saved, settings_warning = read_settings()
+        self._yomitan_url = yomitan_url(saved)
         log_warning = " ".join(
             error for error in (self.logs.overworld.error, self.logs.battle.error) if error
         )
@@ -1274,6 +1703,12 @@ class Window(QWidget):
         self.side_layout.setContentsMargins(0, 8, 0, 0)
         self.side_layout.setSpacing(8)
         self.side_host.hide()
+        self.lookup_view = QPlainTextEdit()
+        self.lookup_view.setReadOnly(True)
+        self.lookup_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.lookup_view.setFont(QFont("WenQuanYi Zen Hei Mono", 14))
+        self.lookup_view.setMinimumHeight(120)
+        self.lookup_view.setPlaceholderText("Click a word to look it up.")
 
         ui_font = QFont("WenQuanYi Zen Hei Mono", 12)
         self.voice_box = QComboBox()
@@ -1288,6 +1723,11 @@ class Window(QWidget):
         self.slow_box.toggled.connect(self._save_voice)
         self.card_btn = QPushButton("Card")
         self.card_btn.clicked.connect(self.make_card)
+        self.lookup_btn = QPushButton("Look up")
+        self.lookup_btn.clicked.connect(self.look_up)
+        self.lookup_card_btn = QPushButton("Card from lookup")
+        self.lookup_card_btn.clicked.connect(self.card_from_lookup)
+        self.lookup_card_btn.setEnabled(False)
         self.export_btn = QPushButton("Export")
         self.export_btn.clicked.connect(self.export_history)
         self.save_btn = QPushButton("Save mp3")
@@ -1302,6 +1742,7 @@ class Window(QWidget):
         layout.addWidget(self.status)
         layout.addWidget(self.dialogue_view, 2)
         layout.addWidget(self.side_host, 1)
+        layout.addWidget(self.lookup_view, 1)
         voices = QHBoxLayout()
         voices.addWidget(self.voice_box, 1)
         voices.addWidget(self.style_box, 1)
@@ -1309,6 +1750,8 @@ class Window(QWidget):
         layout.addLayout(voices)
         row = QHBoxLayout()
         row.addStretch(1)
+        row.addWidget(self.lookup_btn)
+        row.addWidget(self.lookup_card_btn)
         row.addWidget(self.card_btn)
         row.addWidget(self.export_btn)
         row.addWidget(self.save_btn)
@@ -1325,6 +1768,16 @@ class Window(QWidget):
         self.reader.updated.connect(self.on_screen)
         self.reader.start()
 
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            event.type() == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+            and isinstance(obj, QPlainTextEdit)
+            and obj in self._views()
+        ):
+            QTimer.singleShot(0, lambda view=obj: self._lookup_from_view(view))
+        return super().eventFilter(obj, event)
+
     def _make_view(self) -> QPlainTextEdit:
         view = QPlainTextEdit()
         view.setReadOnly(True)
@@ -1332,6 +1785,7 @@ class Window(QWidget):
         view.setFont(QFont("WenQuanYi Zen Hei Mono", 18))
         view.setTabChangesFocus(True)
         view.setMinimumHeight(72)
+        view.installEventFilter(self)
         return view
 
     def _views(self) -> list[QPlainTextEdit]:
@@ -1629,6 +2083,12 @@ class Window(QWidget):
         self.reader.stop()
         self._wait_worker(self._player)
         self._wait_worker(self._recorder)
+        for worker in self._lookups:
+            try:
+                worker.result.disconnect(self._on_lookup)
+            except TypeError:
+                pass
+            self._wait_worker(worker)
         self._wait_worker(self.reader)
 
     def _finish_audio(self, error: str, done: str = "") -> None:
@@ -1666,6 +2126,86 @@ class Window(QWidget):
             return
         reading, sentence = fields
         dialog = CardDialog(reading, reading, sentence, self)
+        if dialog.exec():
+            self._set_status("Added the card.")
+
+    def look_up(self) -> None:
+        self._lookup_from_view(self._active())
+
+    def _lookup_from_view(self, view: QPlainTextEdit | None) -> None:
+        view = self._live_view(view)
+        if view is None:
+            return
+        text = view.toPlainText()
+        if not text.strip():
+            return
+        cursor = view.textCursor()
+        selected = cursor.selectedText() if cursor.hasSelection() else ""
+        position = cursor.selectionStart() if cursor.hasSelection() else cursor.position()
+        block = view.document().findBlock(min(position, max(0, len(text) - 1)))
+        line = block.text() if block.isValid() else text
+        index = position - block.position() if block.isValid() else position
+        if selected:
+            query = clean_lookup_text(selected)
+        else:
+            query = lookup_term_at(line, index)
+        if not query:
+            return
+        lines = []
+        start = min(cursor.selectionStart(), cursor.selectionEnd()) if cursor.hasSelection() else block.position()
+        end = max(cursor.selectionStart(), cursor.selectionEnd()) if cursor.hasSelection() else block.position() + len(line)
+        current = view.document().findBlock(start)
+        while current.isValid() and current.position() < end:
+            lines.append(current.text())
+            current = current.next()
+        sentence = "".join(utterance(speakable(part)) for part in lines) or utterance(speakable(line))
+        self._start_lookup(line, index, selected, sentence)
+
+    def _start_lookup(self, line: str, index: int, selected: str, sentence: str) -> None:
+        self._lookup_generation += 1
+        generation = self._lookup_generation
+        self.lookup_view.setPlainText("Looking up…")
+        self.lookup_card_btn.setEnabled(False)
+        worker = Lookup(generation, line, index, selected, sentence, self._yomitan_url)
+        worker.result.connect(self._on_lookup)
+        self._lookup_worker = worker
+        self._lookups.append(worker)
+        worker.start()
+
+    def _on_lookup(self, generation: int, error: str, payload: object) -> None:
+        self._lookups = [worker for worker in self._lookups if worker.isRunning()]
+        if generation != self._lookup_generation:
+            return
+        if error:
+            self._lookup = None
+            self.lookup_card_btn.setEnabled(False)
+            self.lookup_view.setPlainText(error)
+            self._set_status(error)
+            return
+        if not isinstance(payload, dict):
+            self._lookup = None
+            self.lookup_card_btn.setEnabled(False)
+            self.lookup_view.setPlainText("No definition.")
+            return
+        self._lookup = payload
+        self.lookup_view.setPlainText(str(payload.get("text") or ""))
+        found = bool(payload.get("found"))
+        self.lookup_card_btn.setEnabled(found)
+        if not found:
+            query = str(payload.get("query") or "")
+            self._set_status(f"No definition for {query}." if query else "Click a word to look it up.")
+
+    def card_from_lookup(self) -> None:
+        if not self._lookup or not self._lookup.get("found"):
+            self._set_status("Look up a word to make a card.")
+            return
+        dialog = CardDialog(
+            str(self._lookup.get("term") or ""),
+            str(self._lookup.get("reading") or ""),
+            str(self._lookup.get("sentence") or ""),
+            self,
+            str(self._lookup.get("gloss") or ""),
+        )
         if dialog.exec():
             self._set_status("Added the card.")
 
@@ -2181,12 +2721,16 @@ def self_test() -> None:
         loaded, warning = read_settings(settings_path)
         assert loaded["speaker"] == SPEAKER and loaded["slow"] is False, loaded
         assert "saveDir" not in loaded, loaded
+        assert loaded["yomitanUrl"] == YOMITAN, loaded
         assert "speaker" in warning and "slow" in warning and "saveDir" in warning, warning
         settings_path.write_text('{"speaker": true}', encoding="utf-8")
         loaded, warning = read_settings(settings_path)
         assert loaded["speaker"] == SPEAKER and warning, (loaded, warning)
+        settings_path.write_text('{"yomitanUrl": 1}', encoding="utf-8")
+        loaded, warning = read_settings(settings_path)
+        assert loaded["yomitanUrl"] == YOMITAN and "yomitanUrl" in warning, (loaded, warning)
         settings_path.write_text(
-            '{"speaker": 3, "slow": true, "saveDir": "/tmp", "keep": 1}',
+            '{"speaker": 3, "slow": true, "saveDir": "/tmp", "yomitanUrl": "http://127.0.0.1:19633/", "keep": 1}',
             encoding="utf-8",
         )
         loaded, warning = read_settings(settings_path)
@@ -2194,6 +2738,7 @@ def self_test() -> None:
             "speaker": 3,
             "slow": True,
             "saveDir": "/tmp",
+            "yomitanUrl": "http://127.0.0.1:19633",
             "keep": 1,
         }, loaded
         assert warning == "", warning
@@ -2494,6 +3039,208 @@ def self_test() -> None:
         if window.reader.isRunning():
             window.close()
             app.processEvents()
+
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    fixture = {
+        "index": 0,
+        "dictionaryEntries": [
+            {
+                "type": "term",
+                "isPrimary": True,
+                "score": 200,
+                "headwords": [
+                    {
+                        "index": 0,
+                        "term": "分かる",
+                        "reading": "わかる",
+                        "tags": [],
+                        "wordClasses": ["v5"],
+                    }
+                ],
+                "definitions": [
+                    {
+                        "dictionary": "Jitendex.org [2025-05-13]",
+                        "dictionaryAlias": "Jitendex.org [2025-05-13]",
+                        "tags": [
+                            {"name": "priority form", "category": "frequent"},
+                            {"name": "★", "category": "popular"},
+                        ],
+                        "entries": [
+                            {
+                                "type": "structured-content",
+                                "content": [
+                                    {
+                                        "tag": "ul",
+                                        "content": [
+                                            {
+                                                "tag": "li",
+                                                "content": [
+                                                    {"tag": "span", "content": "5-dan"},
+                                                    {
+                                                        "tag": "ul",
+                                                        "data": {"content": "glossary"},
+                                                        "content": [
+                                                            {"tag": "li", "content": "to understand"},
+                                                            {"tag": "li", "content": "to comprehend"},
+                                                            {"tag": "li", "content": "to grasp"},
+                                                        ],
+                                                    },
+                                                ],
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+                "frequencies": [
+                    {
+                        "dictionary": "JPDBv2㋕",
+                        "frequency": 455,
+                        "displayValue": "455㋕",
+                    }
+                ],
+            }
+        ],
+        "originalTextLength": 3,
+    }
+    hits = parse_term_entries(fixture)
+    assert hits and hits[0].term == "分かる" and hits[0].reading == "わかる", hits
+    assert "to understand" in hits[0].glosses, hits[0].glosses
+    assert hits[0].dictionary.startswith("Jitendex"), hits[0].dictionary
+    assert "★" in hits[0].tags and "455㋕" in hits[0].frequencies, hits[0]
+    shown = format_lookup("わかる", hits)
+    assert "分かる" in shown and "to understand" in shown and "455㋕" in shown, shown
+    assert parse_term_entries({"index": 0, "dictionaryEntries": []}) == []
+    assert lookup_term_at("やせいの　ポッポが　とびだしてきた！", 5) == "ポッポが"
+    assert lookup_term_at("わかる", 1) == "わかる"
+    tokens = tokens_from_tokenize(
+        [
+            {
+                "content": [
+                    [{"text": "やせいの", "reading": ""}],
+                    [{"text": "　", "reading": ""}],
+                    [{"text": "ポッポが", "reading": ""}],
+                    [{"text": "　", "reading": ""}],
+                    [{"text": "とびだしてきた！", "reading": ""}],
+                ]
+            }
+        ]
+    )
+    assert token_at(tokens, "やせいの　ポッポが　とびだしてきた！", 5) == "ポッポが"
+
+    class YomitanMock(BaseHTTPRequestHandler):
+        hits = 0
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            try:
+                body = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                body = {}
+            path = self.path.split("?", 1)[0]
+            if path == "/tokenize":
+                payload = [
+                    {
+                        "id": "scan",
+                        "source": "scanning-parser",
+                        "dictionary": None,
+                        "index": 0,
+                        "content": [
+                            [{"text": "やせいの", "reading": ""}],
+                            [{"text": "　", "reading": ""}],
+                            [{"text": "ポッポが", "reading": ""}],
+                            [{"text": "　", "reading": ""}],
+                            [{"text": "とびだしてきた！", "reading": ""}],
+                        ],
+                    }
+                ]
+            elif path == "/termEntries":
+                term = body.get("term") if isinstance(body, dict) else ""
+                YomitanMock.hits += 1
+                if term in ("わかる", "分かる"):
+                    payload = fixture
+                else:
+                    payload = {"index": 0, "dictionaryEntries": [], "originalTextLength": 0}
+            elif path == "/yomitanVersion":
+                payload = {"version": "0.0.0.0"}
+            else:
+                self.send_error(404)
+                return
+            data = json.dumps(payload, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_args: object) -> None:
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), YomitanMock)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    mock_url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        found = lookup_word("わかる", 0, "わかる", "わかる", mock_url)
+        assert found["found"] and found["term"] == "分かる" and found["reading"] == "わかる", found
+        assert "to understand" in found["text"], found
+        empty = lookup_word("xxxx", 0, "xxxx", "xxxx", mock_url)
+        assert not empty["found"] and empty["text"] == "No definition for xxxx.", empty
+        clicked = lookup_word("やせいの　ポッポが　とびだしてきた！", 5, "", "やせいのポッポがとびだしてきた！", mock_url)
+        assert not clicked["found"], clicked
+        try:
+            lookup_word("わかる", 0, "わかる", "わかる", "http://127.0.0.1:1")
+        except ConnectionError as error:
+            assert str(error) == YOMITAN_DOWN, error
+        else:
+            raise AssertionError("unreachable Yomitan was accepted")
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        window = Window()
+        window.reader.stop()
+        window.reader.updated.disconnect(window.on_screen)
+        window.reader.wait(1000)
+        window._yomitan_url = mock_url
+        window.dialogue_view.setPlainText("わかる")
+        window._focused = window.dialogue_view
+        cursor = window.dialogue_view.textCursor()
+        cursor.setPosition(1)
+        window.dialogue_view.setTextCursor(cursor)
+        window.look_up()
+        deadline = time.monotonic() + 3
+        while window.lookup_view.toPlainText() in ("", "Looking up…") and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        text = window.lookup_view.toPlainText()
+        assert "分かる" in text and "to understand" in text, text
+        assert window.lookup_card_btn.isEnabled()
+        window._yomitan_url = "http://127.0.0.1:1"
+        window.look_up()
+        deadline = time.monotonic() + 3
+        while window.lookup_view.toPlainText() in ("", "Looking up…", text) and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert window.status.text() == YOMITAN_DOWN, window.status.text()
+        assert YOMITAN_DOWN in window.lookup_view.toPlainText()
+        window._yomitan_url = mock_url
+        window.dialogue_view.setPlainText("xxxx")
+        window.look_up()
+        deadline = time.monotonic() + 3
+        while "No definition" not in window.lookup_view.toPlainText() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert window.lookup_view.toPlainText() == "No definition for xxxx.", window.lookup_view.toPlainText()
+        window.close()
+        app.processEvents()
+    finally:
+        server.shutdown()
+        server.server_close()
     print("ok")
 
 
