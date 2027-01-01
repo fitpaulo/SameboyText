@@ -1,10 +1,11 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 # Show the kana on the SameBoy screen. Play speaks the current text.
 
 from __future__ import annotations
 
 import io
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -43,8 +44,10 @@ WIDTH = 20
 HEIGHT = 18
 SPEAKER = 29
 ENGINE = "http://127.0.0.1:50021"
-CONFIG = Path.home() / ".config" / "sameboy-text" / "settings.json"
-LOG_DIR = Path(__file__).resolve().parent / "logs"
+APP_ID = "sameboy-text"
+CONFIG = Path.home() / ".config" / APP_ID / "settings.json"
+LEGACY_LOG_DIR = Path(__file__).resolve().parent / "logs"
+LOG_NAMES = ("overworld.txt", "battle.txt")
 CHOOSING_POKEMON = (
     "Choosing a Pokémon. The names, levels, and HP are written on the game screen."
 )
@@ -54,6 +57,8 @@ CURSORS = "▶▷▼"
 LINE_GAP = 0.45
 # A page clear lasts about a third of a second. A menu stays up longer.
 SPEECH_GAP = 0.8
+# The same page coming back after this long is a new speech, not a menu.
+MENU_GAP = 5.0
 
 # Tile indexes from the Japanese Gen 1 font. Marks sit on the row above.
 CHAR = {
@@ -271,6 +276,8 @@ class Readout(NamedTuple):
     # None when the battle byte was not read. Any non-zero value is a battle.
     in_battle: bool | None = None
     notice: str = ""
+    # A failed poll. The window keeps the last good screen until a read succeeds.
+    failed: bool = False
 
 
 def _rows(screen: bytes) -> list[bytes]:
@@ -466,6 +473,7 @@ class DialogueHistory:
         self._live: list[str] = []
         self._repeats = 0
         self._empty_since: float | None = None
+        self._restore_ok = False
         self._gap_next = False
         self._pending_gap = False
         self._battle: bool | None = None
@@ -481,15 +489,34 @@ class DialogueHistory:
         if self._battle is None:
             self._battle = in_battle
 
-    def _uncover(self, lines: list[str]) -> bool:
+    def _same_kept_page(self, lines: list[str]) -> bool:
+        # A page kept in the other log is a new speech, even when the words match.
+        return bool(
+            lines
+            and self._pages
+            and lines == self._pages[-1]
+            and self._archive
+            and self._archive[-1][0] == self._battle
+        )
+
+    def _short_return(self, now: float) -> bool:
+        return self._empty_since is not None and now - self._empty_since < MENU_GAP
+
+    def _uncover(self, lines: list[str], now: float) -> bool:
         # The switch menu covers the message box, so the line looks like it left.
-        # When the same line comes back, it is still the one already kept.
-        if lines and not self._live and not self._settled and self._pages and lines == self._pages[-1]:
+        # When the same line comes back soon, it is still the one already kept.
+        if (
+            self._same_kept_page(lines)
+            and not self._live
+            and not self._settled
+            and self._short_return(now)
+        ):
             self._pop_kept()
             self._settled = list(lines)
             self._live = list(lines)
             self._repeats = 1
             self._empty_since = None
+            self._restore_ok = False
             return True
         return False
 
@@ -530,7 +557,7 @@ class DialogueHistory:
             self._settled = list(self._live)
         if lines != self._live:
             self._apply_separate(lines)
-            if self._uncover(lines):
+            if self._uncover(lines, now):
                 return
         if lines == self._live:
             self._repeats += 1
@@ -541,6 +568,9 @@ class DialogueHistory:
             if self._empty_since is None:
                 self._empty_since = now
         elif self._empty_since is not None:
+            # The page is kept only after it sits still, so remember whether
+            # this return was soon enough to be the same speech.
+            self._restore_ok = self._short_return(now)
             if now - self._empty_since >= SPEECH_GAP and (self._pages or self._settled):
                 self._gap_next = True
             self._empty_since = None
@@ -548,11 +578,12 @@ class DialogueHistory:
         # before keeping what left, or that frame is stored as its own page.
         if self._repeats < 1 or lines == self._settled:
             return
-        self._commit(lines)
+        self._commit(lines, self._restore_ok)
+        self._restore_ok = False
 
-    def _commit(self, lines: list[str]) -> None:
+    def _commit(self, lines: list[str], restore: bool = False) -> None:
         old = self._settled
-        if lines and not old and self._pages and lines == self._pages[-1]:
+        if restore and not old and self._same_kept_page(lines):
             # The box only blinked, or a menu covered it. The same page came back.
             self._pop_kept()
             self._settled = lines
@@ -681,8 +712,13 @@ def _overlap_tail(old: list[str], new: list[str]) -> int:
     return 0
 
 
-def _same_open_speech(old: list[str], new: list[str]) -> bool:
-    return old == new or _grew(old, new) or _overlap_tail(old, new) > 0
+def _same_open_speech(old: list[str], new: list[str], continued: bool = False) -> bool:
+    # After a restart the open line may still be on screen, or it may have
+    # scrolled. A new speech that only starts with the old text is not that line.
+    # Once this session has continued it, later typing can still lengthen it.
+    if old == new or _overlap_tail(old, new) > 0:
+        return True
+    return continued and _grew(old, new)
 
 
 def _merge_open(old: list[str], new: list[str]) -> list[str]:
@@ -699,10 +735,22 @@ def _merge_open(old: list[str], new: list[str]) -> list[str]:
 class LogFile:
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.raw = path.read_text(encoding="utf-8") if path.is_file() else ""
+        self.error = ""
+        self.raw = ""
+        self._speeches: list[list[str]] = []
+        self._open: list[str] | None = None
+        try:
+            if path.is_file():
+                self.raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            self.error = f"Could not read {path.name}: {error}"
+            return
         self._speeches, self._open = parse_log(self.raw)
+        self._continued = False
 
     def update(self, speeches: list[list[str]], last_open: bool) -> None:
+        if self.error:
+            return
         pending = [speech for speech in speeches if speech]
         if not pending:
             return
@@ -719,8 +767,9 @@ class LogFile:
         base = [list(speech) for speech in self._speeches]
         pending = [list(speech) for speech in speeches]
         if self._open is not None:
-            if _same_open_speech(self._open, pending[0]):
+            if _same_open_speech(self._open, pending[0], self._continued):
                 pending[0] = _merge_open(self._open, pending[0])
+                self._continued = True
             else:
                 base.append(list(self._open))
         return render_log(base + pending, last_open)
@@ -731,10 +780,17 @@ class PlayLogs:
         self.overworld = LogFile(folder / "overworld.txt")
         self.battle = LogFile(folder / "battle.txt")
 
-    def update(self, history: DialogueHistory) -> None:
+    def update(self, history: DialogueHistory) -> str:
+        errors: list[str] = []
         for in_battle, log in ((False, self.overworld), (True, self.battle)):
             speeches, last_open = history.logged(in_battle)
-            log.update(speeches, last_open)
+            try:
+                log.update(speeches, last_open)
+            except OSError as error:
+                log.error = f"Could not write {log.path.name}: {error}"
+            if log.error:
+                errors.append(log.error)
+        return " ".join(errors)
 
 
 def read_core_memory(addr: int, length: int) -> bytes:
@@ -751,16 +807,21 @@ def read_core_memory(addr: int, length: int) -> bytes:
     if not reply.startswith("READ_CORE_MEMORY"):
         raise ConnectionError(reply or WAITING)
     payload = reply[len("READ_CORE_MEMORY"):].strip()
-    _addr, _, rest = payload.partition(" ")
+    got_addr, _, rest = payload.partition(" ")
     if rest.startswith("-1") or not rest:
         detail = rest.removeprefix("-1").strip()
         if "memory map" in detail or "descriptor" in detail:
             raise ConnectionError("RetroArch is up. Load the game.")
         raise ConnectionError(detail or "RetroArch could not read the screen.")
-    data = bytes(int(part, 16) for part in rest.split())
-    if len(data) < length:
-        data = data.ljust(length, b"\x00")
-    return data[:length]
+    try:
+        answered = int(got_addr, 16)
+        data = bytes(int(part, 16) for part in rest.split())
+    except ValueError:
+        raise ConnectionError("RetroArch could not read the screen.") from None
+    # Keep a reply only when it is the requested address and the requested length.
+    if answered != addr or len(data) != length:
+        raise ConnectionError("RetroArch could not read the screen.")
+    return data
 
 
 def read_tilemap() -> bytes:
@@ -818,10 +879,10 @@ class Reader(QThread):
                     status = "Connected. No text on the screen."
             except ConnectionError as error:
                 status = str(error)
-                got = Readout(None, [], [])
+                got = Readout(None, [], [], failed=True)
             except Exception as error:
                 status = str(error)
-                got = Readout(None, [], [])
+                got = Readout(None, [], [], failed=True)
             self.updated.emit(status, got)
             self.msleep(250)
 
@@ -938,16 +999,65 @@ class Recorder(QThread):
             self.result.emit("" if not self._run else str(error))
 
 
-def load_settings() -> dict:
+def default_settings() -> dict:
+    return {"speaker": SPEAKER, "slow": False}
+
+
+def _valid_speaker(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def read_settings(path: Path | None = None) -> tuple[dict, str]:
+    target = CONFIG if path is None else path
+    settings = default_settings()
     try:
-        return json.loads(CONFIG.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return settings, ""
+    except (OSError, UnicodeDecodeError):
+        return settings, "The settings file could not be read. Using the defaults."
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return settings, "The settings file is not valid JSON. Using the defaults."
+    if not isinstance(data, dict):
+        return settings, "The settings file is not a JSON object. Using the defaults."
+    ignored: list[str] = []
+    if "speaker" in data:
+        if _valid_speaker(data["speaker"]):
+            settings["speaker"] = data["speaker"]
+        else:
+            ignored.append("speaker")
+    if "slow" in data:
+        if isinstance(data["slow"], bool):
+            settings["slow"] = data["slow"]
+        else:
+            ignored.append("slow")
+    if "saveDir" in data:
+        if isinstance(data["saveDir"], str):
+            settings["saveDir"] = data["saveDir"]
+        else:
+            ignored.append("saveDir")
+    for key, value in data.items():
+        if key not in ("speaker", "slow", "saveDir"):
+            settings[key] = value
+    warning = ""
+    if ignored:
+        warning = "Ignoring invalid settings: " + ", ".join(ignored) + ". Using the defaults."
+    return settings, warning
 
 
-def _write_settings(settings: dict) -> None:
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(json.dumps(settings), encoding="utf-8")
+def load_settings(path: Path | None = None) -> dict:
+    settings, _warning = read_settings(path)
+    return settings
+
+
+def _write_settings(settings: dict, path: Path | None = None) -> None:
+    target = CONFIG if path is None else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(str(target) + ".tmp")
+    temporary.write_text(json.dumps(settings), encoding="utf-8")
+    temporary.replace(target)
 
 
 def save_settings(speaker: int, slow: bool) -> None:
@@ -961,6 +1071,35 @@ def remember_save_dir(path: str) -> None:
     settings = load_settings()
     settings["saveDir"] = str(Path(path).expanduser().parent)
     _write_settings(settings)
+
+
+def state_home() -> Path:
+    configured = os.environ.get("XDG_STATE_HOME", "")
+    if configured and Path(configured).is_absolute():
+        return Path(configured)
+    return Path.home() / ".local" / "state"
+
+
+def state_dir() -> Path:
+    return state_home() / APP_ID
+
+
+def resolve_log_dir(legacy: Path | None = None, dest: Path | None = None) -> Path:
+    source = LEGACY_LOG_DIR if legacy is None else legacy
+    target = state_dir() if dest is None else dest
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return source if source.is_dir() else target
+    for name in LOG_NAMES:
+        old = source / name
+        new = target / name
+        if old.is_file() and not new.exists():
+            try:
+                new.write_bytes(old.read_bytes())
+            except OSError:
+                pass
+    return target
 
 
 def save_start(folder: object, name: str) -> str:
@@ -1116,11 +1255,17 @@ class Window(QWidget):
         self._focused: QPlainTextEdit | None = None
         self._in_battle: bool | None = None
         self.history = DialogueHistory()
-        self.logs = PlayLogs(LOG_DIR)
+        self.logs = PlayLogs(resolve_log_dir())
         self.side_views: list[QPlainTextEdit] = []
-        saved = load_settings()
+        saved, settings_warning = read_settings()
+        log_warning = " ".join(
+            error for error in (self.logs.overworld.error, self.logs.battle.error) if error
+        )
+        self._file_notice = " ".join(
+            part for part in (settings_warning, log_warning) if part
+        )
 
-        self.status = QLabel("Looking for RetroArch…")
+        self.status = QLabel(self._file_notice or "Looking for RetroArch…")
         self.status.setWordWrap(True)
         self.dialogue_view = self._make_view()
         self._focused = self.dialogue_view
@@ -1135,11 +1280,11 @@ class Window(QWidget):
         self.style_box = QComboBox()
         self.voice_box.setFont(ui_font)
         self.style_box.setFont(ui_font)
-        self._fill_voices(load_voices(), int(saved.get("speaker", SPEAKER)))
+        self._fill_voices(load_voices(), saved["speaker"])
         self.voice_box.currentIndexChanged.connect(self._voice_changed)
         self.style_box.currentIndexChanged.connect(self._save_voice)
         self.slow_box = QCheckBox("Slow")
-        self.slow_box.setChecked(bool(saved.get("slow", False)))
+        self.slow_box.setChecked(saved["slow"])
         self.slow_box.toggled.connect(self._save_voice)
         self.card_btn = QPushButton("Card")
         self.card_btn.clicked.connect(self.make_card)
@@ -1309,7 +1454,13 @@ class Window(QWidget):
     def _save_voice(self, *_args: object) -> None:
         save_settings(self._speaker_id(), self.slow_box.isChecked())
 
+    def _with_file_notice(self, status: str) -> str:
+        if self._file_notice and self._file_notice not in status:
+            return f"{self._file_notice} {status}".strip()
+        return status
+
     def _set_base_status(self, status: str) -> None:
+        status = self._with_file_notice(status)
         if status == self._base_status:
             return
         self._base_status = status
@@ -1321,6 +1472,9 @@ class Window(QWidget):
         self.status.setText(status)
 
     def on_screen(self, status: str, got: Readout) -> None:
+        if got.failed:
+            self._set_base_status(status)
+            return
         if got.in_battle is not None:
             if self._in_battle is not None and got.in_battle != self._in_battle:
                 self.history.separate()
@@ -1328,7 +1482,15 @@ class Window(QWidget):
         self.history.set_battle(got.in_battle)
         self._set_base_status(got.notice or status)
         self.history.note([] if got.dialogue is None else got.dialogue, time.monotonic())
-        self.logs.update(self.history)
+        try:
+            log_error = self.logs.update(self.history)
+        except OSError as error:
+            log_error = str(error)
+        if log_error:
+            self._file_notice = " ".join(
+                part for part in (self._file_notice, log_error) if part and part not in self._file_notice
+            )
+            self._set_base_status(got.notice or status)
         main = self.history.text()
         sides = got.sides
         if not main and got.loose and not sides:
@@ -1525,7 +1687,10 @@ class Window(QWidget):
 
     def closeEvent(self, event) -> None:
         self._shutdown()
-        self.logs.update(self.history)
+        try:
+            self.logs.update(self.history)
+        except OSError:
+            pass
         super().closeEvent(event)
 
 
@@ -1925,6 +2090,57 @@ def self_test() -> None:
     held_prompt.note(prompt, 15.0)
     assert held_prompt.text() == "けいじばん\n\nポケモンを　えらんで　ください", held_prompt.text()
 
+    # The same words after a long empty stretch are a new speech.
+    repeated = DialogueHistory()
+    repeated.set_battle(False)
+    repeated.note(["はい"], 0.0)
+    repeated.note(["はい"], 0.2)
+    repeated.note([], 1.0)
+    repeated.note([], 1.2)
+    repeated.note(["はい"], 11.2)
+    repeated.note(["はい"], 11.4)
+    assert repeated.text() == "はい\n\nはい", repeated.text()
+    assert repeated.logged(False) == ([["はい"], ["はい"]], True), repeated.logged(False)
+
+    # The same words opening a fight stay in the overworld log as well.
+    crossed = DialogueHistory()
+    crossed.set_battle(False)
+    crossed.note(["うえ"], 0.0)
+    crossed.note(["うえ"], 0.2)
+    crossed.note([], 0.4)
+    crossed.note([], 0.6)
+    crossed.separate()
+    crossed.set_battle(True)
+    crossed.note(["うえ"], 0.8)
+    crossed.note(["うえ"], 1.0)
+    assert crossed.logged(False) == ([["うえ"]], False), crossed.logged(False)
+    assert crossed.logged(True) == ([["うえ"]], True), crossed.logged(True)
+    assert crossed.text() == "うえ\n\nうえ", crossed.text()
+
+    with tempfile.TemporaryDirectory() as folder:
+        folder_path = Path(folder)
+        PlayLogs(folder_path).update(repeated)
+        assert (folder_path / "overworld.txt").read_text(encoding="utf-8") == "はい\n\nはい\n"
+        PlayLogs(folder_path / "battle-cross").update(crossed)
+        assert (folder_path / "battle-cross" / "overworld.txt").read_text(encoding="utf-8") == (
+            "うえ\n\n"
+        )
+        assert (folder_path / "battle-cross" / "battle.txt").read_text(encoding="utf-8") == "うえ\n"
+        first = DialogueHistory()
+        first.set_battle(False)
+        first.note(["はい"], 0.0)
+        first.note(["はい"], 0.2)
+        PlayLogs(folder_path / "restart").update(first)
+        assert (folder_path / "restart" / "overworld.txt").read_text(encoding="utf-8") == "はい\n"
+        second = DialogueHistory()
+        second.set_battle(False)
+        second.note(["はい、わかりました"], 0.0)
+        second.note(["はい、わかりました"], 0.2)
+        PlayLogs(folder_path / "restart").update(second)
+        assert (folder_path / "restart" / "overworld.txt").read_text(encoding="utf-8") == (
+            "はい\n\nはい、わかりました\n"
+        )
+
     def tone(nframes: int, rate: int = 1000) -> bytes:
         buf = io.BytesIO()
         with wave.open(buf, "wb") as dst:
@@ -1943,6 +2159,84 @@ def self_test() -> None:
     assert save_start(None, "a.mp3") == str(Path.home() / "a.mp3")
     assert save_start("/no/such/sameboy-dir", "a.mp3") == str(Path.home() / "a.mp3")
     assert save_start(str(Path.home()), "a.mp3") == str(Path.home() / "a.mp3")
+
+    with tempfile.TemporaryDirectory() as folder:
+        settings_path = Path(folder) / "settings.json"
+        missing, warning = read_settings(settings_path)
+        assert missing == default_settings() and warning == "", (missing, warning)
+        settings_path.write_text("[]", encoding="utf-8")
+        loaded, warning = read_settings(settings_path)
+        assert loaded["speaker"] == SPEAKER and loaded["slow"] is False, loaded
+        assert warning, warning
+        settings_path.write_bytes(b"\xff\xfe not utf-8")
+        loaded, warning = read_settings(settings_path)
+        assert loaded == default_settings() and warning, (loaded, warning)
+        settings_path.write_text("{", encoding="utf-8")
+        loaded, warning = read_settings(settings_path)
+        assert loaded == default_settings() and warning, (loaded, warning)
+        settings_path.write_text(
+            '{"speaker": "nope", "slow": "yes", "saveDir": 1}',
+            encoding="utf-8",
+        )
+        loaded, warning = read_settings(settings_path)
+        assert loaded["speaker"] == SPEAKER and loaded["slow"] is False, loaded
+        assert "saveDir" not in loaded, loaded
+        assert "speaker" in warning and "slow" in warning and "saveDir" in warning, warning
+        settings_path.write_text('{"speaker": true}', encoding="utf-8")
+        loaded, warning = read_settings(settings_path)
+        assert loaded["speaker"] == SPEAKER and warning, (loaded, warning)
+        settings_path.write_text(
+            '{"speaker": 3, "slow": true, "saveDir": "/tmp", "keep": 1}',
+            encoding="utf-8",
+        )
+        loaded, warning = read_settings(settings_path)
+        assert loaded == {
+            "speaker": 3,
+            "slow": True,
+            "saveDir": "/tmp",
+            "keep": 1,
+        }, loaded
+        assert warning == "", warning
+        _write_settings({"speaker": 8, "slow": True}, settings_path)
+        loaded, warning = read_settings(settings_path)
+        assert loaded["speaker"] == 8 and loaded["slow"] is True and warning == "", loaded
+        assert not Path(str(settings_path) + ".tmp").exists()
+
+        legacy = Path(folder) / "legacy"
+        dest = Path(folder) / "state" / APP_ID
+        legacy.mkdir()
+        (legacy / "overworld.txt").write_text("けいじばん\n\n", encoding="utf-8")
+        resolved = resolve_log_dir(legacy, dest)
+        assert resolved == dest
+        assert (dest / "overworld.txt").read_text(encoding="utf-8") == "けいじばん\n\n"
+        (legacy / "overworld.txt").write_text("べつの\n\n", encoding="utf-8")
+        resolve_log_dir(legacy, dest)
+        assert (dest / "overworld.txt").read_text(encoding="utf-8") == "けいじばん\n\n"
+        (dest / "battle.txt").write_bytes(b"\xff")
+        broken = PlayLogs(dest)
+        assert broken.battle.error
+        spoken = DialogueHistory()
+        spoken.set_battle(True)
+        spoken.note(["やせいの　ポッポが"], 0.0)
+        spoken.note(["やせいの　ポッポが"], 0.2)
+        assert broken.update(spoken)
+        blocked = Path(folder) / "blocked"
+        blocked.write_text("x", encoding="utf-8")
+        assert PlayLogs(blocked).update(spoken)
+
+    old_state = os.environ.get("XDG_STATE_HOME")
+    try:
+        os.environ["XDG_STATE_HOME"] = "/tmp/sameboy-state-test"
+        assert state_dir() == Path("/tmp/sameboy-state-test") / APP_ID
+        os.environ["XDG_STATE_HOME"] = "relative-state"
+        assert state_dir() == Path.home() / ".local" / "state" / APP_ID
+        os.environ["XDG_STATE_HOME"] = ""
+        assert state_dir() == Path.home() / ".local" / "state" / APP_ID
+    finally:
+        if old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = old_state
     encoded = encode_mp3(tone(1000))
     with tempfile.NamedTemporaryFile(prefix="sameboy-text-", suffix=".mp3") as handle:
         handle.write(encoded)
@@ -1957,6 +2251,106 @@ def self_test() -> None:
             text=True,
         )
     assert 0.9 < float(probed.stdout) < 1.3, probed.stdout
+
+    def memory_packet(addr: int, data: bytes) -> bytes:
+        body = " ".join(f"{byte:02X}" for byte in data)
+        return f"READ_CORE_MEMORY {addr:x} {body}\n".encode()
+
+    class ReplySock:
+        def __init__(self, packet: bytes) -> None:
+            self.packet = packet
+
+        def settimeout(self, _timeout: float) -> None:
+            return None
+
+        def sendto(self, _data: bytes, _addr: tuple[str, int]) -> None:
+            return None
+
+        def recv(self, _size: int) -> bytes:
+            return self.packet
+
+        def close(self) -> None:
+            return None
+
+    real_socket = socket.socket
+    try:
+        socket.socket = lambda *_args, **_kwargs: ReplySock(memory_packet(0xC3A0, b"\x01\x02"))
+        assert read_core_memory(0xC3A0, 2) == b"\x01\x02"
+        socket.socket = lambda *_args, **_kwargs: ReplySock(memory_packet(0xC3A0, b"\x01"))
+        try:
+            read_core_memory(0xC3A0, 2)
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError("short reply was accepted")
+        socket.socket = lambda *_args, **_kwargs: ReplySock(memory_packet(0xC3A0, b"\x01\x02\x03"))
+        try:
+            read_core_memory(0xC3A0, 2)
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError("long reply was accepted")
+        socket.socket = lambda *_args, **_kwargs: ReplySock(memory_packet(0xC3A1, b"\x01\x02"))
+        try:
+            read_core_memory(0xC3A0, 2)
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError("mismatched address was accepted")
+    finally:
+        socket.socket = real_socket
+
+    # A failed poll leaves the open speech, log, and side panels as they are.
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    seen: list[tuple[str, Readout]] = []
+    original_tilemap = read_tilemap
+
+    def boom() -> bytes:
+        raise ConnectionError("RetroArch could not read the screen.")
+
+    globals()["read_tilemap"] = boom
+    reader = Reader()
+    reader.updated.connect(lambda status, got: seen.append((status, got)))
+    try:
+        reader.start()
+        waited = 0
+        while not seen and waited < 40:
+            app.processEvents()
+            reader.msleep(50)
+            waited += 1
+        reader.stop()
+        reader.wait(1000)
+        app.processEvents()
+    finally:
+        globals()["read_tilemap"] = original_tilemap
+    assert seen, "reader did not report the failed read"
+    assert seen[0][1].failed, seen[0]
+    assert seen[0][0] == "RetroArch could not read the screen.", seen[0]
+
+    window = Window()
+    window.reader.stop()
+    window.reader.updated.disconnect(window.on_screen)
+    window.reader.wait(1000)
+    with tempfile.TemporaryDirectory() as folder:
+        window.logs = PlayLogs(Path(folder))
+        shown = Readout(["そのまま"], [["たたかう"]], [], in_battle=False)
+        window.on_screen("Select the words, then Play.", shown)
+        window.on_screen("Select the words, then Play.", shown)
+        kept = window.history.text()
+        sides = window.side_views[0].toPlainText()
+        log_before = (Path(folder) / "overworld.txt").read_text(encoding="utf-8")
+        missed = Readout(None, [], [], failed=True)
+        window.on_screen("RetroArch could not read the screen.", missed)
+        window.on_screen("RetroArch could not read the screen.", missed)
+        assert window.history.text() == kept, window.history.text()
+        assert window.side_views and window.side_views[0].toPlainText() == sides
+        assert not window.side_host.isHidden()
+        assert window.status.text() == "RetroArch could not read the screen."
+        log_after = (Path(folder) / "overworld.txt").read_text(encoding="utf-8")
+        assert log_after == log_before, log_after
+        assert not log_after.endswith("\n\n"), log_after
+    window.close()
 
     played: list[str] = []
 
@@ -2031,7 +2425,6 @@ def self_test() -> None:
         globals()["synthesize"] = real_synthesize
         subprocess.Popen = real_popen
 
-    import os
     from PyQt6.QtCore import QCoreApplication, QEvent
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
