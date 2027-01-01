@@ -12,8 +12,14 @@ dependencies = [
     "PyQt6",
 ]
 
-[project.scripts]
-sameboy-text = "watch:main"
+[project.optional-dependencies]
+dev = ["pytest"]
 
-[tool.setuptools]
-py-modules = ["watch"]
+[project.scripts]
+sameboy-text = "sameboy_text.app:main"
+
+[tool.setuptools.packages.find]
+include = ["sameboy_text*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
