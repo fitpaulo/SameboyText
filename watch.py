@@ -271,6 +271,8 @@ class Readout(NamedTuple):
     # None when the battle byte was not read. Any non-zero value is a battle.
     in_battle: bool | None = None
     notice: str = ""
+    # A failed poll. The window keeps the last good screen until a read succeeds.
+    failed: bool = False
 
 
 def _rows(screen: bytes) -> list[bytes]:
@@ -751,16 +753,21 @@ def read_core_memory(addr: int, length: int) -> bytes:
     if not reply.startswith("READ_CORE_MEMORY"):
         raise ConnectionError(reply or WAITING)
     payload = reply[len("READ_CORE_MEMORY"):].strip()
-    _addr, _, rest = payload.partition(" ")
+    got_addr, _, rest = payload.partition(" ")
     if rest.startswith("-1") or not rest:
         detail = rest.removeprefix("-1").strip()
         if "memory map" in detail or "descriptor" in detail:
             raise ConnectionError("RetroArch is up. Load the game.")
         raise ConnectionError(detail or "RetroArch could not read the screen.")
-    data = bytes(int(part, 16) for part in rest.split())
-    if len(data) < length:
-        data = data.ljust(length, b"\x00")
-    return data[:length]
+    try:
+        answered = int(got_addr, 16)
+        data = bytes(int(part, 16) for part in rest.split())
+    except ValueError:
+        raise ConnectionError("RetroArch could not read the screen.") from None
+    # Keep a reply only when it is the requested address and the requested length.
+    if answered != addr or len(data) != length:
+        raise ConnectionError("RetroArch could not read the screen.")
+    return data
 
 
 def read_tilemap() -> bytes:
@@ -818,10 +825,10 @@ class Reader(QThread):
                     status = "Connected. No text on the screen."
             except ConnectionError as error:
                 status = str(error)
-                got = Readout(None, [], [])
+                got = Readout(None, [], [], failed=True)
             except Exception as error:
                 status = str(error)
-                got = Readout(None, [], [])
+                got = Readout(None, [], [], failed=True)
             self.updated.emit(status, got)
             self.msleep(250)
 
@@ -1255,6 +1262,9 @@ class Window(QWidget):
         self.status.setText(status)
 
     def on_screen(self, status: str, got: Readout) -> None:
+        if got.failed:
+            self._set_base_status(status)
+            return
         if got.in_battle is not None:
             if self._in_battle is not None and got.in_battle != self._in_battle:
                 self.history.separate()
@@ -1852,6 +1862,107 @@ def self_test() -> None:
             text=True,
         )
     assert 0.9 < float(probed.stdout) < 1.3, probed.stdout
+
+    def memory_packet(addr: int, data: bytes) -> bytes:
+        body = " ".join(f"{byte:02X}" for byte in data)
+        return f"READ_CORE_MEMORY {addr:x} {body}\n".encode()
+
+    class ReplySock:
+        def __init__(self, packet: bytes) -> None:
+            self.packet = packet
+
+        def settimeout(self, _timeout: float) -> None:
+            return None
+
+        def sendto(self, _data: bytes, _addr: tuple[str, int]) -> None:
+            return None
+
+        def recv(self, _size: int) -> bytes:
+            return self.packet
+
+        def close(self) -> None:
+            return None
+
+    real_socket = socket.socket
+    try:
+        socket.socket = lambda *_args, **_kwargs: ReplySock(memory_packet(0xC3A0, b"\x01\x02"))
+        assert read_core_memory(0xC3A0, 2) == b"\x01\x02"
+        socket.socket = lambda *_args, **_kwargs: ReplySock(memory_packet(0xC3A0, b"\x01"))
+        try:
+            read_core_memory(0xC3A0, 2)
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError("short reply was accepted")
+        socket.socket = lambda *_args, **_kwargs: ReplySock(memory_packet(0xC3A0, b"\x01\x02\x03"))
+        try:
+            read_core_memory(0xC3A0, 2)
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError("long reply was accepted")
+        socket.socket = lambda *_args, **_kwargs: ReplySock(memory_packet(0xC3A1, b"\x01\x02"))
+        try:
+            read_core_memory(0xC3A0, 2)
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError("mismatched address was accepted")
+    finally:
+        socket.socket = real_socket
+
+    # A failed poll leaves the open speech, log, and side panels as they are.
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    seen: list[tuple[str, Readout]] = []
+    original_tilemap = read_tilemap
+
+    def boom() -> bytes:
+        raise ConnectionError("RetroArch could not read the screen.")
+
+    globals()["read_tilemap"] = boom
+    reader = Reader()
+    reader.updated.connect(lambda status, got: seen.append((status, got)))
+    try:
+        reader.start()
+        waited = 0
+        while not seen and waited < 40:
+            app.processEvents()
+            reader.msleep(50)
+            waited += 1
+        reader.stop()
+        reader.wait(1000)
+        app.processEvents()
+    finally:
+        globals()["read_tilemap"] = original_tilemap
+    assert seen, "reader did not report the failed read"
+    assert seen[0][1].failed, seen[0]
+    assert seen[0][0] == "RetroArch could not read the screen.", seen[0]
+
+    window = Window()
+    window.reader.stop()
+    window.reader.updated.disconnect(window.on_screen)
+    window.reader.wait(1000)
+    with tempfile.TemporaryDirectory() as folder:
+        window.logs = PlayLogs(Path(folder))
+        shown = Readout(["そのまま"], [["たたかう"]], [], in_battle=False)
+        window.on_screen("Select the words, then Play.", shown)
+        window.on_screen("Select the words, then Play.", shown)
+        kept = window.history.text()
+        sides = window.side_views[0].toPlainText()
+        log_before = (Path(folder) / "overworld.txt").read_text(encoding="utf-8")
+        missed = Readout(None, [], [], failed=True)
+        window.on_screen("RetroArch could not read the screen.", missed)
+        window.on_screen("RetroArch could not read the screen.", missed)
+        assert window.history.text() == kept, window.history.text()
+        assert window.side_views and window.side_views[0].toPlainText() == sides
+        assert not window.side_host.isHidden()
+        assert window.status.text() == "RetroArch could not read the screen."
+        log_after = (Path(folder) / "overworld.txt").read_text(encoding="utf-8")
+        assert log_after == log_before, log_after
+        assert not log_after.endswith("\n\n"), log_after
+    window.close()
     print("ok")
 
 
