@@ -39,7 +39,15 @@ FIXTURE = {
                                         {
                                             "tag": "li",
                                             "content": [
-                                                {"tag": "span", "content": "5-dan"},
+                                                {
+                                                    "tag": "span",
+                                                    "data": {
+                                                        "class": "tag",
+                                                        "code": "v5",
+                                                        "content": "part-of-speech-info",
+                                                    },
+                                                    "content": "5-dan",
+                                                },
                                                 {
                                                     "tag": "ul",
                                                     "data": {"content": "glossary"},
@@ -65,6 +73,7 @@ FIXTURE = {
                     "displayValue": "455㋕",
                 }
             ],
+            "maxOriginalTextLength": 3,
         }
     ],
     "originalTextLength": 3,

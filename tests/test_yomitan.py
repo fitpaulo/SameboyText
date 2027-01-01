@@ -22,7 +22,12 @@ def test_lookup_parsing() -> None:
     assert hits[0].dictionary.startswith("Jitendex"), hits[0].dictionary
     assert "★" in hits[0].tags and "455㋕" in hits[0].frequencies, hits[0]
     shown = format_lookup("わかる", hits)
-    assert "分かる" in shown and "to understand" in shown and "455㋕" in shown, shown
+    assert "分かる" in shown and "to understand" in shown and "5-dan" in shown, shown
+    assert "\n\n" in shown, shown
+    assert "455㋕" not in shown, shown
+    alt = hits[0]._replace(term="解る")
+    grouped = format_lookup("わかる", [hits[0], alt])
+    assert "分かる / 解る" in grouped, grouped
     assert parse_term_entries({"index": 0, "dictionaryEntries": []}) == []
     assert lookup_term_at("やせいの　ポッポが　とびだしてきた！", 5) == "ポッポが"
     assert lookup_term_at("わかる", 1) == "わかる"
