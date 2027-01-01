@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sameboy-text"
+version = "0.1.0"
+description = "Read Japanese Pokémon dialogue from a SameBoy screen in RetroArch."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PyQt6",
+]
+
+[project.scripts]
+sameboy-text = "watch:main"
+
+[tool.setuptools]
+py-modules = ["watch"]

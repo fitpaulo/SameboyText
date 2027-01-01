@@ -1,10 +1,11 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 # Show the kana on the SameBoy screen. Play speaks the current text.
 
 from __future__ import annotations
 
 import io
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -43,8 +44,10 @@ WIDTH = 20
 HEIGHT = 18
 SPEAKER = 29
 ENGINE = "http://127.0.0.1:50021"
-CONFIG = Path.home() / ".config" / "sameboy-text" / "settings.json"
-LOG_DIR = Path(__file__).resolve().parent / "logs"
+APP_ID = "sameboy-text"
+CONFIG = Path.home() / ".config" / APP_ID / "settings.json"
+LEGACY_LOG_DIR = Path(__file__).resolve().parent / "logs"
+LOG_NAMES = ("overworld.txt", "battle.txt")
 CHOOSING_POKEMON = (
     "Choosing a Pokémon. The names, levels, and HP are written on the game screen."
 )
@@ -699,10 +702,21 @@ def _merge_open(old: list[str], new: list[str]) -> list[str]:
 class LogFile:
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.raw = path.read_text(encoding="utf-8") if path.is_file() else ""
+        self.error = ""
+        self.raw = ""
+        self._speeches: list[list[str]] = []
+        self._open: list[str] | None = None
+        try:
+            if path.is_file():
+                self.raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            self.error = f"Could not read {path.name}: {error}"
+            return
         self._speeches, self._open = parse_log(self.raw)
 
     def update(self, speeches: list[list[str]], last_open: bool) -> None:
+        if self.error:
+            return
         pending = [speech for speech in speeches if speech]
         if not pending:
             return
@@ -731,10 +745,17 @@ class PlayLogs:
         self.overworld = LogFile(folder / "overworld.txt")
         self.battle = LogFile(folder / "battle.txt")
 
-    def update(self, history: DialogueHistory) -> None:
+    def update(self, history: DialogueHistory) -> str:
+        errors: list[str] = []
         for in_battle, log in ((False, self.overworld), (True, self.battle)):
             speeches, last_open = history.logged(in_battle)
-            log.update(speeches, last_open)
+            try:
+                log.update(speeches, last_open)
+            except OSError as error:
+                log.error = f"Could not write {log.path.name}: {error}"
+            if log.error:
+                errors.append(log.error)
+        return " ".join(errors)
 
 
 def read_core_memory(addr: int, length: int) -> bytes:
@@ -878,16 +899,65 @@ class Recorder(QThread):
             self.result.emit(str(error))
 
 
-def load_settings() -> dict:
+def default_settings() -> dict:
+    return {"speaker": SPEAKER, "slow": False}
+
+
+def _valid_speaker(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def read_settings(path: Path | None = None) -> tuple[dict, str]:
+    target = CONFIG if path is None else path
+    settings = default_settings()
     try:
-        return json.loads(CONFIG.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return settings, ""
+    except (OSError, UnicodeDecodeError):
+        return settings, "The settings file could not be read. Using the defaults."
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return settings, "The settings file is not valid JSON. Using the defaults."
+    if not isinstance(data, dict):
+        return settings, "The settings file is not a JSON object. Using the defaults."
+    ignored: list[str] = []
+    if "speaker" in data:
+        if _valid_speaker(data["speaker"]):
+            settings["speaker"] = data["speaker"]
+        else:
+            ignored.append("speaker")
+    if "slow" in data:
+        if isinstance(data["slow"], bool):
+            settings["slow"] = data["slow"]
+        else:
+            ignored.append("slow")
+    if "saveDir" in data:
+        if isinstance(data["saveDir"], str):
+            settings["saveDir"] = data["saveDir"]
+        else:
+            ignored.append("saveDir")
+    for key, value in data.items():
+        if key not in ("speaker", "slow", "saveDir"):
+            settings[key] = value
+    warning = ""
+    if ignored:
+        warning = "Ignoring invalid settings: " + ", ".join(ignored) + ". Using the defaults."
+    return settings, warning
 
 
-def _write_settings(settings: dict) -> None:
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(json.dumps(settings), encoding="utf-8")
+def load_settings(path: Path | None = None) -> dict:
+    settings, _warning = read_settings(path)
+    return settings
+
+
+def _write_settings(settings: dict, path: Path | None = None) -> None:
+    target = CONFIG if path is None else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(str(target) + ".tmp")
+    temporary.write_text(json.dumps(settings), encoding="utf-8")
+    temporary.replace(target)
 
 
 def save_settings(speaker: int, slow: bool) -> None:
@@ -901,6 +971,35 @@ def remember_save_dir(path: str) -> None:
     settings = load_settings()
     settings["saveDir"] = str(Path(path).expanduser().parent)
     _write_settings(settings)
+
+
+def state_home() -> Path:
+    configured = os.environ.get("XDG_STATE_HOME", "")
+    if configured and Path(configured).is_absolute():
+        return Path(configured)
+    return Path.home() / ".local" / "state"
+
+
+def state_dir() -> Path:
+    return state_home() / APP_ID
+
+
+def resolve_log_dir(legacy: Path | None = None, dest: Path | None = None) -> Path:
+    source = LEGACY_LOG_DIR if legacy is None else legacy
+    target = state_dir() if dest is None else dest
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return source if source.is_dir() else target
+    for name in LOG_NAMES:
+        old = source / name
+        new = target / name
+        if old.is_file() and not new.exists():
+            try:
+                new.write_bytes(old.read_bytes())
+            except OSError:
+                pass
+    return target
 
 
 def save_start(folder: object, name: str) -> str:
@@ -1056,11 +1155,17 @@ class Window(QWidget):
         self._focused: QPlainTextEdit | None = None
         self._in_battle: bool | None = None
         self.history = DialogueHistory()
-        self.logs = PlayLogs(LOG_DIR)
+        self.logs = PlayLogs(resolve_log_dir())
         self.side_views: list[QPlainTextEdit] = []
-        saved = load_settings()
+        saved, settings_warning = read_settings()
+        log_warning = " ".join(
+            error for error in (self.logs.overworld.error, self.logs.battle.error) if error
+        )
+        self._file_notice = " ".join(
+            part for part in (settings_warning, log_warning) if part
+        )
 
-        self.status = QLabel("Looking for RetroArch…")
+        self.status = QLabel(self._file_notice or "Looking for RetroArch…")
         self.status.setWordWrap(True)
         self.dialogue_view = self._make_view()
         self._focused = self.dialogue_view
@@ -1075,11 +1180,11 @@ class Window(QWidget):
         self.style_box = QComboBox()
         self.voice_box.setFont(ui_font)
         self.style_box.setFont(ui_font)
-        self._fill_voices(load_voices(), int(saved.get("speaker", SPEAKER)))
+        self._fill_voices(load_voices(), saved["speaker"])
         self.voice_box.currentIndexChanged.connect(self._voice_changed)
         self.style_box.currentIndexChanged.connect(self._save_voice)
         self.slow_box = QCheckBox("Slow")
-        self.slow_box.setChecked(bool(saved.get("slow", False)))
+        self.slow_box.setChecked(saved["slow"])
         self.slow_box.toggled.connect(self._save_voice)
         self.card_btn = QPushButton("Card")
         self.card_btn.clicked.connect(self.make_card)
@@ -1243,7 +1348,13 @@ class Window(QWidget):
     def _save_voice(self, *_args: object) -> None:
         save_settings(self._speaker_id(), self.slow_box.isChecked())
 
+    def _with_file_notice(self, status: str) -> str:
+        if self._file_notice and self._file_notice not in status:
+            return f"{self._file_notice} {status}".strip()
+        return status
+
     def _set_base_status(self, status: str) -> None:
+        status = self._with_file_notice(status)
         if status == self._base_status:
             return
         self._base_status = status
@@ -1262,7 +1373,15 @@ class Window(QWidget):
         self.history.set_battle(got.in_battle)
         self._set_base_status(got.notice or status)
         self.history.note([] if got.dialogue is None else got.dialogue, time.monotonic())
-        self.logs.update(self.history)
+        try:
+            log_error = self.logs.update(self.history)
+        except OSError as error:
+            log_error = str(error)
+        if log_error:
+            self._file_notice = " ".join(
+                part for part in (self._file_notice, log_error) if part and part not in self._file_notice
+            )
+            self._set_base_status(got.notice or status)
         main = self.history.text()
         sides = got.sides
         if not main and got.loose and not sides:
@@ -1420,7 +1539,10 @@ class Window(QWidget):
     def closeEvent(self, event) -> None:
         self.reader.stop()
         self.reader.wait(1000)
-        self.logs.update(self.history)
+        try:
+            self.logs.update(self.history)
+        except OSError:
+            pass
         super().closeEvent(event)
 
 
@@ -1838,6 +1960,84 @@ def self_test() -> None:
     assert save_start(None, "a.mp3") == str(Path.home() / "a.mp3")
     assert save_start("/no/such/sameboy-dir", "a.mp3") == str(Path.home() / "a.mp3")
     assert save_start(str(Path.home()), "a.mp3") == str(Path.home() / "a.mp3")
+
+    with tempfile.TemporaryDirectory() as folder:
+        settings_path = Path(folder) / "settings.json"
+        missing, warning = read_settings(settings_path)
+        assert missing == default_settings() and warning == "", (missing, warning)
+        settings_path.write_text("[]", encoding="utf-8")
+        loaded, warning = read_settings(settings_path)
+        assert loaded["speaker"] == SPEAKER and loaded["slow"] is False, loaded
+        assert warning, warning
+        settings_path.write_bytes(b"\xff\xfe not utf-8")
+        loaded, warning = read_settings(settings_path)
+        assert loaded == default_settings() and warning, (loaded, warning)
+        settings_path.write_text("{", encoding="utf-8")
+        loaded, warning = read_settings(settings_path)
+        assert loaded == default_settings() and warning, (loaded, warning)
+        settings_path.write_text(
+            '{"speaker": "nope", "slow": "yes", "saveDir": 1}',
+            encoding="utf-8",
+        )
+        loaded, warning = read_settings(settings_path)
+        assert loaded["speaker"] == SPEAKER and loaded["slow"] is False, loaded
+        assert "saveDir" not in loaded, loaded
+        assert "speaker" in warning and "slow" in warning and "saveDir" in warning, warning
+        settings_path.write_text('{"speaker": true}', encoding="utf-8")
+        loaded, warning = read_settings(settings_path)
+        assert loaded["speaker"] == SPEAKER and warning, (loaded, warning)
+        settings_path.write_text(
+            '{"speaker": 3, "slow": true, "saveDir": "/tmp", "keep": 1}',
+            encoding="utf-8",
+        )
+        loaded, warning = read_settings(settings_path)
+        assert loaded == {
+            "speaker": 3,
+            "slow": True,
+            "saveDir": "/tmp",
+            "keep": 1,
+        }, loaded
+        assert warning == "", warning
+        _write_settings({"speaker": 8, "slow": True}, settings_path)
+        loaded, warning = read_settings(settings_path)
+        assert loaded["speaker"] == 8 and loaded["slow"] is True and warning == "", loaded
+        assert not Path(str(settings_path) + ".tmp").exists()
+
+        legacy = Path(folder) / "legacy"
+        dest = Path(folder) / "state" / APP_ID
+        legacy.mkdir()
+        (legacy / "overworld.txt").write_text("けいじばん\n\n", encoding="utf-8")
+        resolved = resolve_log_dir(legacy, dest)
+        assert resolved == dest
+        assert (dest / "overworld.txt").read_text(encoding="utf-8") == "けいじばん\n\n"
+        (legacy / "overworld.txt").write_text("べつの\n\n", encoding="utf-8")
+        resolve_log_dir(legacy, dest)
+        assert (dest / "overworld.txt").read_text(encoding="utf-8") == "けいじばん\n\n"
+        (dest / "battle.txt").write_bytes(b"\xff")
+        broken = PlayLogs(dest)
+        assert broken.battle.error
+        spoken = DialogueHistory()
+        spoken.set_battle(True)
+        spoken.note(["やせいの　ポッポが"], 0.0)
+        spoken.note(["やせいの　ポッポが"], 0.2)
+        assert broken.update(spoken)
+        blocked = Path(folder) / "blocked"
+        blocked.write_text("x", encoding="utf-8")
+        assert PlayLogs(blocked).update(spoken)
+
+    old_state = os.environ.get("XDG_STATE_HOME")
+    try:
+        os.environ["XDG_STATE_HOME"] = "/tmp/sameboy-state-test"
+        assert state_dir() == Path("/tmp/sameboy-state-test") / APP_ID
+        os.environ["XDG_STATE_HOME"] = "relative-state"
+        assert state_dir() == Path.home() / ".local" / "state" / APP_ID
+        os.environ["XDG_STATE_HOME"] = ""
+        assert state_dir() == Path.home() / ".local" / "state" / APP_ID
+    finally:
+        if old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = old_state
     encoded = encode_mp3(tone(1000))
     with tempfile.NamedTemporaryFile(prefix="sameboy-text-", suffix=".mp3") as handle:
         handle.write(encoded)

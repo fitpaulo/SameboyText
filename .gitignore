@@ -1,2 +1,12 @@
 __pycache__/
+*.py[cod]
+*$py.class
+.venv/
+*.tmp
+*.gb
+*.gbc
+*.sav
 logs/
+build/
+dist/
+*.egg-info/
