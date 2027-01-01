@@ -895,24 +895,75 @@ class Player(QThread):
         self._lines = lines
         self._speaker = speaker
         self._slow = slow
+        self._run = True
+        self._play: subprocess.Popen | None = None
+
+    def stop(self) -> None:
+        self._run = False
+        self._halt_play()
+
+    def _halt_play(self) -> None:
+        proc = self._play
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def _pause(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while self._run:
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(0.05, left))
 
     def run(self) -> None:
         paths: list[str] = []
         try:
             for line in self._lines:
+                if not self._run:
+                    self.result.emit("")
+                    return
                 wav = synthesize(utterance(line, slow=self._slow), self._speaker)
+                if not self._run:
+                    self.result.emit("")
+                    return
                 handle = tempfile.NamedTemporaryFile(prefix="sameboy-text-", suffix=".wav", delete=False)
                 handle.write(wav)
                 handle.close()
                 paths.append(handle.name)
             for index, path in enumerate(paths):
-                subprocess.run(["pw-play", path], check=True)
+                if not self._run:
+                    break
+                proc = subprocess.Popen(["pw-play", path])
+                self._play = proc
+                try:
+                    while True:
+                        try:
+                            code = proc.wait(timeout=0.05)
+                            break
+                        except subprocess.TimeoutExpired:
+                            if not self._run:
+                                self._halt_play()
+                                code = proc.poll()
+                                break
+                    if self._run and code not in (0, None):
+                        raise subprocess.CalledProcessError(code, ["pw-play", path])
+                finally:
+                    self._play = None
+                if not self._run:
+                    break
                 if index + 1 < len(paths):
-                    time.sleep(LINE_GAP)
+                    self._pause(LINE_GAP)
             self.result.emit("")
         except Exception as error:
-            self.result.emit(str(error))
+            self.result.emit("" if not self._run else str(error))
         finally:
+            self._play = None
             for path in paths:
                 Path(path).unlink(missing_ok=True)
 
@@ -926,17 +977,26 @@ class Recorder(QThread):
         self._speaker = speaker
         self._slow = slow
         self._path = path
+        self._run = True
+
+    def stop(self) -> None:
+        self._run = False
 
     def run(self) -> None:
         try:
-            chunks = [
-                synthesize(utterance(line, slow=self._slow), self._speaker)
-                for line in self._lines
-            ]
+            chunks = []
+            for line in self._lines:
+                if not self._run:
+                    self.result.emit("")
+                    return
+                chunks.append(synthesize(utterance(line, slow=self._slow), self._speaker))
+            if not self._run:
+                self.result.emit("")
+                return
             Path(self._path).write_bytes(encode_mp3(join_wavs(chunks)))
             self.result.emit("")
         except Exception as error:
-            self.result.emit(str(error))
+            self.result.emit("" if not self._run else str(error))
 
 
 def default_settings() -> dict:
@@ -1234,6 +1294,9 @@ class Window(QWidget):
         self.save_btn.clicked.connect(self.save_mp3)
         self.play_btn = QPushButton("Play selection")
         self.play_btn.clicked.connect(self.play)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.clicked.connect(self.stop_audio)
+        self.stop_btn.setEnabled(False)
 
         layout = QVBoxLayout(self)
         layout.addWidget(self.status)
@@ -1250,6 +1313,7 @@ class Window(QWidget):
         row.addWidget(self.export_btn)
         row.addWidget(self.save_btn)
         row.addWidget(self.play_btn)
+        row.addWidget(self.stop_btn)
         layout.addLayout(row)
 
         app = QApplication.instance()
@@ -1331,6 +1395,8 @@ class Window(QWidget):
         if len(texts) != len(self.side_views):
             if self._focused in self.side_views:
                 self._focused = None
+            if self._playing in self.side_views:
+                self._playing = None
             while self.side_layout.count():
                 item = self.side_layout.takeAt(0)
                 widget = item.widget()
@@ -1458,6 +1524,15 @@ class Window(QWidget):
     def _set_busy(self, busy: bool) -> None:
         self.play_btn.setEnabled(not busy)
         self.save_btn.setEnabled(not busy)
+        self.stop_btn.setEnabled(busy)
+
+    def _live_view(self, view: QPlainTextEdit | None) -> QPlainTextEdit | None:
+        if view is None:
+            return None
+        for candidate in self._views():
+            if candidate is view:
+                return view
+        return None
 
     def _chosen_lines(self) -> tuple[QPlainTextEdit, bool, list[str]] | None:
         view = self._active()
@@ -1518,12 +1593,43 @@ class Window(QWidget):
     def _drop_auto_highlight(self, auto: bool, view: QPlainTextEdit | None = None) -> None:
         if not auto:
             return
-        target = view or self._playing
+        target = self._live_view(self._playing if view is None else view)
         if target is None:
             return
         cursor = target.textCursor()
         cursor.clearSelection()
         target.setTextCursor(cursor)
+
+    def stop_audio(self) -> None:
+        if self._player is not None and self._player.isRunning():
+            self._player.stop()
+        if self._recorder is not None and self._recorder.isRunning():
+            self._recorder.stop()
+
+    def _wait_worker(self, worker: QThread | None) -> None:
+        if worker is not None:
+            worker.wait()
+
+    def _shutdown(self) -> None:
+        self.stop_audio()
+        if self._player is not None:
+            try:
+                self._player.result.disconnect(self.on_played)
+            except TypeError:
+                pass
+        if self._recorder is not None:
+            try:
+                self._recorder.result.disconnect(self.on_saved)
+            except TypeError:
+                pass
+        try:
+            self.reader.updated.disconnect(self.on_screen)
+        except TypeError:
+            pass
+        self.reader.stop()
+        self._wait_worker(self._player)
+        self._wait_worker(self._recorder)
+        self._wait_worker(self.reader)
 
     def _finish_audio(self, error: str, done: str = "") -> None:
         self._set_busy(False)
@@ -1580,8 +1686,7 @@ class Window(QWidget):
         self._set_status("Exported the dialogue.")
 
     def closeEvent(self, event) -> None:
-        self.reader.stop()
-        self.reader.wait(1000)
+        self._shutdown()
         try:
             self.logs.update(self.history)
         except OSError:
@@ -2196,7 +2301,6 @@ def self_test() -> None:
         socket.socket = real_socket
 
     # A failed poll leaves the open speech, log, and side panels as they are.
-    import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     seen: list[tuple[str, Readout]] = []
@@ -2247,6 +2351,149 @@ def self_test() -> None:
         assert log_after == log_before, log_after
         assert not log_after.endswith("\n\n"), log_after
     window.close()
+
+    played: list[str] = []
+
+    class FakePlay:
+        def __init__(self, args: list[str], *_args: object, **_kwargs: object) -> None:
+            played.append(args[-1])
+            self.args = args
+            self.returncode: int | None = None
+            self._until = time.monotonic() + 5
+
+        def poll(self) -> int | None:
+            if self.returncode is None and time.monotonic() >= self._until:
+                self.returncode = 0
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while self.poll() is None:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                time.sleep(0.01)
+            return self.returncode or 0
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    spoken: list[str] = []
+
+    def fake_synthesize(text: str, speaker: int = SPEAKER) -> bytes:
+        spoken.append(text)
+        return tone(20)
+
+    real_synthesize = synthesize
+    real_popen = subprocess.Popen
+    globals()["synthesize"] = fake_synthesize
+    subprocess.Popen = FakePlay  # type: ignore[misc, assignment]
+    try:
+        player = Player(["いち", "に"], SPEAKER, False)
+        player.start()
+        deadline = time.monotonic() + 2
+        while not played and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert played, "pw-play did not start"
+        player.stop()
+        player.wait()
+        assert not player.isRunning()
+        assert len(played) == 1, played
+        assert spoken == ["いち", "に"], spoken
+
+        spoken.clear()
+        saved = Path(tempfile.mkdtemp()) / "stopped.mp3"
+
+        def slow_synthesize(text: str, speaker: int = SPEAKER) -> bytes:
+            spoken.append(text)
+            time.sleep(0.12)
+            return tone(20)
+
+        globals()["synthesize"] = slow_synthesize
+        recorder = Recorder(["あ", "い", "う"], SPEAKER, False, str(saved))
+        recorder.start()
+        time.sleep(0.05)
+        recorder.stop()
+        recorder.wait()
+        assert not recorder.isRunning()
+        assert spoken, spoken
+        assert len(spoken) < 3, spoken
+        assert not saved.exists()
+    finally:
+        globals()["synthesize"] = real_synthesize
+        subprocess.Popen = real_popen
+
+    from PyQt6.QtCore import QCoreApplication, QEvent
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    window = Window()
+    window.show()
+    app.processEvents()
+    assert window.stop_btn.text() == "Stop"
+    assert not window.stop_btn.isEnabled()
+    window._show_sides([["たたかう"], ["にげる"]])
+    side = window.side_views[0]
+    cursor = side.textCursor()
+    cursor.select(QTextCursor.SelectionType.Document)
+    side.setTextCursor(cursor)
+    window._playing = side
+    window._clear_after_play = True
+    window._focused = side
+    window._show_sides([["どうぐ"]])
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    window._finish_audio("")
+    window._drop_auto_highlight(True, side)
+
+    window._show_sides([["たたかう"], ["にげる"]])
+    side = window.side_views[0]
+    window.side_views[0].setFocus()
+    window._focused = side
+    cursor = side.textCursor()
+    cursor.select(QTextCursor.SelectionType.Document)
+    side.setTextCursor(cursor)
+
+    def cancel_save(*_args: object, **_kwargs: object) -> tuple[str, str]:
+        window._show_sides([])
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        return "", ""
+
+    real_dialog = QFileDialog.getSaveFileName
+    QFileDialog.getSaveFileName = cancel_save  # type: ignore[method-assign, assignment]
+    try:
+        window.save_mp3()
+    finally:
+        QFileDialog.getSaveFileName = real_dialog
+
+    spoken.clear()
+    played.clear()
+    globals()["synthesize"] = fake_synthesize
+    subprocess.Popen = FakePlay  # type: ignore[misc, assignment]
+    try:
+        window.dialogue_view.setPlainText("あいう")
+        window._focused = window.dialogue_view
+        window.play()
+        assert window._busy()
+        assert window.stop_btn.isEnabled()
+        deadline = time.monotonic() + 2
+        while not played and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert played, "playback did not start"
+        window.close()
+        app.processEvents()
+        assert not window.reader.isRunning()
+        assert window._player is not None and not window._player.isRunning()
+        if window._recorder is not None:
+            assert not window._recorder.isRunning()
+    finally:
+        globals()["synthesize"] = real_synthesize
+        subprocess.Popen = real_popen
+        if window.reader.isRunning():
+            window.close()
+            app.processEvents()
     print("ok")
 
 
