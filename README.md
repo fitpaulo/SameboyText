@@ -6,7 +6,7 @@ The game keeps the screen’s letters in memory as kana codes. This reads that t
 
 ## What it does
 
-`watch.py` polls the 20×18 tile map and shows the kana it finds.
+The window polls the 20×18 tile map and shows the kana it finds. The code lives in the `sameboy_text` package: `decoder.py` reads the tile map, `retroarch.py` talks to RetroArch, `history.py` keeps the dialogue and log files, `audio.py` speaks and saves speech, `anki.py` and `yomitan.py` talk to those apps, `settings.py` holds the settings and state paths, and `ui.py` is the window.
 
 - When a text box is on screen, only the letters inside the box are shown. A map tile outside the box can share a byte with a kana, and those were showing up as extra words.
 - Two boxes can be open at once, as on the fight screen, or a question with はい and いいえ. Each box has its own area. Click the one you want. The one drawn on top may cover the other’s edge, and both are still read.
@@ -23,17 +23,17 @@ The game keeps the screen’s letters in memory as kana codes. This reads that t
 
 The main dialogue is also written to two files under the XDG state directory, `$XDG_STATE_HOME/sameboy-text/` or `~/.local/state/sameboy-text/` when that variable is unset: `overworld.txt` and `battle.txt`. A speech goes into the battle file while a fight is going on, and into the overworld file the rest of the time. A line that is still being typed stays in the file where it started. The files keep every settled speech, including after the window is closed and opened again, with a blank line between speeches. The window still shows the recent lines. If older logs sit in `logs/` beside this program, they are copied into the state directory the first time they are needed. A log that cannot be read or written is reported in the status line.
 
-Run `sameboy-text` after installing the package, or `./watch.py`. Self-tests: `python3 watch.py --self-test`.
+Run `sameboy-text` after installing the package, `python3 -m sameboy_text`, or `./watch.py`. Tests: `pip install '.[dev]'` and then `pytest`. From this folder, `python3 watch.py --self-test` still runs those same tests and needs pytest. `ffprobe` is used by the mp3 test.
 
 ## What it needs
 
 - RetroArch, with the SameBoy core, and a Japanese Generation I game. The letter table is Pokémon Blue’s.
 - RetroArch’s network command interface. In `retroarch.cfg`, set `network_cmd_enable = "true"` and `network_cmd_port = "55355"`. `READ_CORE_MEMORY` is how the tile map is read. The port also accepts other commands. A RetroArch that is already open does not listen until it is quit and opened again.
-- Python 3.10 or later, and PyQt6. From this folder, `pip install .` installs both the library and the `sameboy-text` command. `pip install PyQt6` is enough to run `./watch.py`.
+- Python 3.10 or later, and PyQt6. From this folder, `pip install .` installs both the library and the `sameboy-text` command. `pip install PyQt6` is enough to run `./watch.py` or `python3 -m sameboy_text` from this folder.
 - The VOICEVOX engine on `127.0.0.1:50021`. Play uses No.7, speaker 29.
 - Anki, with the AnkiConnect add-on, listening on `127.0.0.1:8765`. Anki has to be open to make a card.
 - Yomitan, for looking up a word. Install [yomitan-api](https://github.com/yomidevs/yomitan-api): download that repository, run `python install_yomitan_api.py`, then in the Yomitan settings turn on advanced options, open **General**, and enable **Enable Yomitan API**. The browser with Yomitan has to stay open. The API listens on `127.0.0.1:19633` unless `yomitanUrl` is changed.
-- PipeWire’s `pw-play`, to play the wav VOICEVOX returns. `ffmpeg`, to save that speech as an mp3. `ffprobe`, from the same ffmpeg package, is used by `--self-test`.
+- PipeWire’s `pw-play`, to play the wav VOICEVOX returns. `ffmpeg`, to save that speech as an mp3. `ffprobe`, from the same ffmpeg package, is used by the tests.
 - A Japanese monospace font. The window asks for WenQuanYi Zen Hei Mono.
 
 One machine starts RetroArch from `/usr/local/bin/retroarch`, which launches `/usr/bin/retroarch` with `~/.config/retroarch/sameboy-text.cfg`, and opens this window from Meta+P as **SameBoy text**. That launcher is optional.
