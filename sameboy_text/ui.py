@@ -302,14 +302,23 @@ class Window(QWidget):
         self.reader.updated.connect(self.on_screen)
         self.reader.start()
 
+    def _view_for(self, obj) -> QPlainTextEdit | None:
+        # Mouse events are delivered to the viewport of the text box.
+        if isinstance(obj, QPlainTextEdit) and obj in self._views():
+            return obj
+        for view in self._views():
+            if obj is view.viewport():
+                return view
+        return None
+
     def eventFilter(self, obj, event) -> bool:
         if (
             event.type() == QEvent.Type.MouseButtonRelease
             and event.button() == Qt.MouseButton.LeftButton
-            and isinstance(obj, QPlainTextEdit)
-            and obj in self._views()
         ):
-            QTimer.singleShot(0, lambda view=obj: self._lookup_from_view(view))
+            view = self._view_for(obj)
+            if view is not None:
+                QTimer.singleShot(0, lambda view=view: self._lookup_from_view(view))
         return super().eventFilter(obj, event)
 
     def _make_view(self) -> QPlainTextEdit:
@@ -320,6 +329,7 @@ class Window(QWidget):
         view.setTabChangesFocus(True)
         view.setMinimumHeight(72)
         view.installEventFilter(self)
+        view.viewport().installEventFilter(self)
         return view
 
     def _views(self) -> list[QPlainTextEdit]:

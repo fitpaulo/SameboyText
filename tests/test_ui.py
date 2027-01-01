@@ -6,8 +6,9 @@ import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from PyQt6.QtCore import QCoreApplication, QEvent
+from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, Qt
 from PyQt6.QtGui import QTextCursor
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QFileDialog
 
 import sameboy_text.audio as audio
@@ -206,6 +207,7 @@ def test_window_lookup() -> None:
         window.reader.updated.disconnect(window.on_screen)
         window.reader.wait(1000)
         window._yomitan_url = mock_url
+        window.show()
         window.dialogue_view.setPlainText("わかる")
         window._focused = window.dialogue_view
         cursor = window.dialogue_view.textCursor()
@@ -235,6 +237,38 @@ def test_window_lookup() -> None:
             app.processEvents()
             time.sleep(0.01)
         assert window.lookup_view.toPlainText() == "No definition for xxxx.", window.lookup_view.toPlainText()
+        window.dialogue_view.setPlainText("わかる")
+        window.lookup_view.setPlainText("")
+        app.processEvents()
+        QTest.mouseClick(
+            window.dialogue_view.viewport(),
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            QPoint(12, 12),
+        )
+        deadline = time.monotonic() + 3
+        while window.lookup_view.toPlainText() in ("", "Looking up…") and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        clicked = window.lookup_view.toPlainText()
+        assert "分かる" in clicked and "to understand" in clicked, clicked
+        window.lookup_view.setPlainText("")
+        cursor = window.dialogue_view.textCursor()
+        cursor.setPosition(0)
+        cursor.setPosition(3, QTextCursor.MoveMode.KeepAnchor)
+        window.dialogue_view.setTextCursor(cursor)
+        QTest.mouseRelease(
+            window.dialogue_view.viewport(),
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            QPoint(20, 12),
+        )
+        deadline = time.monotonic() + 3
+        while window.lookup_view.toPlainText() in ("", "Looking up…") and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        highlighted = window.lookup_view.toPlainText()
+        assert "分かる" in highlighted and "to understand" in highlighted, highlighted
         window.close()
         app.processEvents()
     finally:

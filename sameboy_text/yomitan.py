@@ -205,6 +205,105 @@ def _glosses_from(node: object) -> list[str]:
     return [text] if text else []
 
 
+_SKIP_CONTENT = {
+    "extra-info",
+    "example-sentence",
+    "example-sentence-a",
+    "example-sentence-b",
+    "forms",
+    "attribution",
+    "sense-note",
+}
+
+
+def _content_kind(node: object) -> str:
+    if not isinstance(node, dict):
+        return ""
+    data = node.get("data")
+    if isinstance(data, dict) and isinstance(data.get("content"), str):
+        return data["content"]
+    return ""
+
+
+def _part_labels(node: object) -> list[str]:
+    found: list[str] = []
+
+    def walk(item: object) -> None:
+        if isinstance(item, list):
+            for child in item:
+                walk(child)
+            return
+        if not isinstance(item, dict):
+            return
+        kind = _content_kind(item)
+        if kind in _SKIP_CONTENT or item.get("tag") == "rt":
+            return
+        if kind == "part-of-speech-info":
+            text = _plain_text(item.get("content")).strip()
+            if text and text not in found:
+                found.append(text)
+            return
+        if "content" in item:
+            walk(item.get("content"))
+
+    walk(node)
+    return found
+
+
+def _senses_from(node: object) -> list[LookupSense]:
+    senses: list[LookupSense] = []
+
+    def add_sense(parts: list[str], glosses: list[str]) -> None:
+        cleaned = [text for text in glosses if text]
+        if cleaned:
+            senses.append(LookupSense(list(parts), cleaned))
+
+    def walk(item: object, parts: list[str]) -> None:
+        if isinstance(item, list):
+            local = list(parts)
+            for child in item:
+                if isinstance(child, dict) and _content_kind(child) == "part-of-speech-info":
+                    text = _plain_text(child.get("content")).strip()
+                    if text and text not in local:
+                        local.append(text)
+                else:
+                    walk(child, local)
+            return
+        if isinstance(item, str):
+            return
+        if not isinstance(item, dict):
+            return
+        kind = _content_kind(item)
+        if kind in _SKIP_CONTENT or item.get("tag") == "rt":
+            return
+        if kind == "part-of-speech-info":
+            return
+        if kind == "sense-group":
+            group = _part_labels(item) or list(parts)
+            walk(item.get("content"), group)
+            return
+        if kind == "sense":
+            add_sense(parts, _glossary_items(item))
+            return
+        if kind == "glossary":
+            add_sense(parts, _glossary_items(item))
+            return
+        if "entries" in item:
+            walk(item.get("entries"), parts)
+            return
+        if "content" in item:
+            walk(item.get("content"), parts)
+
+    if isinstance(node, list) and node and all(isinstance(item, str) for item in node):
+        add_sense([], [item.strip() for item in node if isinstance(item, str)])
+        return senses
+    if isinstance(node, str) and node.strip():
+        add_sense([], [node.strip()])
+        return senses
+    walk(node, [])
+    return senses
+
+
 def _tag_names(tags: object) -> list[str]:
     names: list[str] = []
     if isinstance(tags, str) and tags.strip():
@@ -237,6 +336,11 @@ def _frequency_labels(freqs: object) -> list[str]:
     return labels
 
 
+class LookupSense(NamedTuple):
+    parts: list[str]
+    glosses: list[str]
+
+
 class LookupHit(NamedTuple):
     term: str
     reading: str
@@ -244,12 +348,16 @@ class LookupHit(NamedTuple):
     glosses: list[str]
     tags: list[str]
     frequencies: list[str]
+    senses: list[LookupSense] = []
+    match_length: int = 0
+    parts: list[str] = []
 
 
 def _parse_dictionary_entry(entry: object) -> LookupHit | None:
     if not isinstance(entry, dict):
         if isinstance(entry, str) and entry.strip():
-            return LookupHit(entry.strip(), "", "", [entry.strip()], [], [])
+            sense = LookupSense([], [entry.strip()])
+            return LookupHit(entry.strip(), "", "", [entry.strip()], [], [], [sense])
         return None
     term = ""
     reading = ""
@@ -269,6 +377,7 @@ def _parse_dictionary_entry(entry: object) -> LookupHit | None:
         reading = entry["reading"]
     dictionary = ""
     glosses: list[str] = []
+    senses: list[LookupSense] = []
     definitions = entry.get("definitions")
     if isinstance(definitions, list):
         for definition in definitions:
@@ -278,20 +387,42 @@ def _parse_dictionary_entry(entry: object) -> LookupHit | None:
                     if isinstance(name, str):
                         dictionary = name
                 tags.extend(name for name in _tag_names(definition.get("tags")) if name not in tags)
-            glosses.extend(_glosses_from(definition))
+            found = _senses_from(definition)
+            if found:
+                senses.extend(found)
+            else:
+                glosses.extend(_glosses_from(definition))
     elif definitions is not None:
-        glosses.extend(_glosses_from(definitions))
-    if not glosses:
+        found = _senses_from(definitions)
+        if found:
+            senses.extend(found)
+        else:
+            glosses.extend(_glosses_from(definitions))
+    if not senses and not glosses:
         glosses.extend(_glosses_from(entry.get("glossary")))
+    if senses:
+        glosses = [text for sense in senses for text in sense.glosses]
+    elif glosses:
+        senses = [LookupSense(_part_labels(definitions), glosses)]
     if not dictionary:
         name = entry.get("dictionaryAlias") or entry.get("dictionary")
         if isinstance(name, str):
             dictionary = name
     tags.extend(name for name in _tag_names(entry.get("tags")) if name not in tags)
     frequencies = _frequency_labels(entry.get("frequencies"))
+    parts: list[str] = []
+    for sense in senses:
+        for part in sense.parts:
+            if part not in parts:
+                parts.append(part)
+    match_length = entry.get("maxOriginalTextLength")
+    if not isinstance(match_length, int):
+        match_length = 0
     if not term and not glosses:
         return None
-    return LookupHit(term, reading, dictionary, glosses, tags, frequencies)
+    return LookupHit(
+        term, reading, dictionary, glosses, tags, frequencies, senses, match_length, parts
+    )
 
 
 def parse_term_entries(data: object) -> list[LookupHit]:
@@ -316,19 +447,79 @@ def parse_term_entries(data: object) -> list[LookupHit]:
     return hits
 
 
+def best_hits(hits: list[LookupHit]) -> list[LookupHit]:
+    lengths = [hit.match_length for hit in hits if hit.match_length > 0]
+    if not lengths:
+        return hits
+    longest = max(lengths)
+    kept = [hit for hit in hits if hit.match_length == longest]
+    return kept or hits
+
+
+def _dictionary_label(name: str) -> str:
+    text = name.strip()
+    if text.endswith("]") and " [" in text:
+        text = text[: text.rfind(" [")]
+    if text.endswith(".org"):
+        text = text[: -len(".org")]
+    return text
+
+
+def _group_spellings(hits: list[LookupHit]) -> list[LookupHit]:
+    grouped: list[LookupHit] = []
+    for hit in hits:
+        if (
+            grouped
+            and grouped[-1].reading == hit.reading
+            and grouped[-1].glosses == hit.glosses
+            and grouped[-1].parts == hit.parts
+            and hit.term
+            and hit.term not in grouped[-1].term.split(" / ")
+        ):
+            previous = grouped[-1]
+            grouped[-1] = previous._replace(term=f"{previous.term} / {hit.term}")
+        else:
+            grouped.append(hit)
+    return grouped
+
+
 def format_lookup(query: str, hits: list[LookupHit]) -> str:
     if not hits:
         return f"No definition for {query}." if query else "Click a word to look it up."
     blocks = []
-    for hit in hits:
+    for hit in _group_spellings(best_hits(hits)):
         head = hit.term or query
         if hit.reading and hit.reading != head:
             head = f"{head}  {hit.reading}"
         lines = [head]
-        meta = [part for part in (hit.dictionary, " ".join(hit.tags), " ".join(hit.frequencies)) if part]
-        if meta:
-            lines.append(" · ".join(meta))
-        lines.extend(hit.glosses)
+        senses = hit.senses or [LookupSense(hit.parts, hit.glosses)]
+        numbered = sum(1 for sense in senses if sense.glosses) > 1
+        sense_no = 0
+        shown_parts: list[str] | None = None
+        body: list[str] = []
+        for sense in senses:
+            if not sense.glosses:
+                continue
+            if sense.parts and sense.parts != shown_parts:
+                if body:
+                    body.append("")
+                body.append(" · ".join(sense.parts))
+                shown_parts = list(sense.parts)
+            sense_no += 1
+            if numbered:
+                body.append(f"{sense_no}. {sense.glosses[0]}")
+                body.extend(f"   {gloss}" for gloss in sense.glosses[1:])
+            else:
+                body.extend(sense.glosses)
+        if not any(sense.parts for sense in senses):
+            label = _dictionary_label(hit.dictionary)
+            if label:
+                lines.append(label)
+        elif hit.dictionary:
+            lines.append(_dictionary_label(hit.dictionary))
+        if body:
+            lines.append("")
+            lines.extend(body)
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -370,7 +561,7 @@ def lookup_word(line: str, index: int, selected: str, sentence: str, url: str) -
     query = terms[0] if terms else ""
     for term in terms:
         data = yomitan("termEntries", {"term": term}, url)
-        hits = parse_term_entries(data)
+        hits = best_hits(parse_term_entries(data))
         query = term
         if hits:
             break
