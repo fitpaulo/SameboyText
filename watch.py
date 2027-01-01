@@ -57,6 +57,8 @@ CURSORS = "▶▷▼"
 LINE_GAP = 0.45
 # A page clear lasts about a third of a second. A menu stays up longer.
 SPEECH_GAP = 0.8
+# The same page coming back after this long is a new speech, not a menu.
+MENU_GAP = 5.0
 
 # Tile indexes from the Japanese Gen 1 font. Marks sit on the row above.
 CHAR = {
@@ -471,6 +473,7 @@ class DialogueHistory:
         self._live: list[str] = []
         self._repeats = 0
         self._empty_since: float | None = None
+        self._restore_ok = False
         self._gap_next = False
         self._pending_gap = False
         self._battle: bool | None = None
@@ -486,15 +489,34 @@ class DialogueHistory:
         if self._battle is None:
             self._battle = in_battle
 
-    def _uncover(self, lines: list[str]) -> bool:
+    def _same_kept_page(self, lines: list[str]) -> bool:
+        # A page kept in the other log is a new speech, even when the words match.
+        return bool(
+            lines
+            and self._pages
+            and lines == self._pages[-1]
+            and self._archive
+            and self._archive[-1][0] == self._battle
+        )
+
+    def _short_return(self, now: float) -> bool:
+        return self._empty_since is not None and now - self._empty_since < MENU_GAP
+
+    def _uncover(self, lines: list[str], now: float) -> bool:
         # The switch menu covers the message box, so the line looks like it left.
-        # When the same line comes back, it is still the one already kept.
-        if lines and not self._live and not self._settled and self._pages and lines == self._pages[-1]:
+        # When the same line comes back soon, it is still the one already kept.
+        if (
+            self._same_kept_page(lines)
+            and not self._live
+            and not self._settled
+            and self._short_return(now)
+        ):
             self._pop_kept()
             self._settled = list(lines)
             self._live = list(lines)
             self._repeats = 1
             self._empty_since = None
+            self._restore_ok = False
             return True
         return False
 
@@ -535,7 +557,7 @@ class DialogueHistory:
             self._settled = list(self._live)
         if lines != self._live:
             self._apply_separate(lines)
-            if self._uncover(lines):
+            if self._uncover(lines, now):
                 return
         if lines == self._live:
             self._repeats += 1
@@ -546,6 +568,9 @@ class DialogueHistory:
             if self._empty_since is None:
                 self._empty_since = now
         elif self._empty_since is not None:
+            # The page is kept only after it sits still, so remember whether
+            # this return was soon enough to be the same speech.
+            self._restore_ok = self._short_return(now)
             if now - self._empty_since >= SPEECH_GAP and (self._pages or self._settled):
                 self._gap_next = True
             self._empty_since = None
@@ -553,11 +578,12 @@ class DialogueHistory:
         # before keeping what left, or that frame is stored as its own page.
         if self._repeats < 1 or lines == self._settled:
             return
-        self._commit(lines)
+        self._commit(lines, self._restore_ok)
+        self._restore_ok = False
 
-    def _commit(self, lines: list[str]) -> None:
+    def _commit(self, lines: list[str], restore: bool = False) -> None:
         old = self._settled
-        if lines and not old and self._pages and lines == self._pages[-1]:
+        if restore and not old and self._same_kept_page(lines):
             # The box only blinked, or a menu covered it. The same page came back.
             self._pop_kept()
             self._settled = lines
@@ -686,8 +712,13 @@ def _overlap_tail(old: list[str], new: list[str]) -> int:
     return 0
 
 
-def _same_open_speech(old: list[str], new: list[str]) -> bool:
-    return old == new or _grew(old, new) or _overlap_tail(old, new) > 0
+def _same_open_speech(old: list[str], new: list[str], continued: bool = False) -> bool:
+    # After a restart the open line may still be on screen, or it may have
+    # scrolled. A new speech that only starts with the old text is not that line.
+    # Once this session has continued it, later typing can still lengthen it.
+    if old == new or _overlap_tail(old, new) > 0:
+        return True
+    return continued and _grew(old, new)
 
 
 def _merge_open(old: list[str], new: list[str]) -> list[str]:
@@ -715,6 +746,7 @@ class LogFile:
             self.error = f"Could not read {path.name}: {error}"
             return
         self._speeches, self._open = parse_log(self.raw)
+        self._continued = False
 
     def update(self, speeches: list[list[str]], last_open: bool) -> None:
         if self.error:
@@ -735,8 +767,9 @@ class LogFile:
         base = [list(speech) for speech in self._speeches]
         pending = [list(speech) for speech in speeches]
         if self._open is not None:
-            if _same_open_speech(self._open, pending[0]):
+            if _same_open_speech(self._open, pending[0], self._continued):
                 pending[0] = _merge_open(self._open, pending[0])
+                self._continued = True
             else:
                 base.append(list(self._open))
         return render_log(base + pending, last_open)
@@ -1951,6 +1984,57 @@ def self_test() -> None:
     held_prompt.note([], 13.2)
     held_prompt.note(prompt, 15.0)
     assert held_prompt.text() == "けいじばん\n\nポケモンを　えらんで　ください", held_prompt.text()
+
+    # The same words after a long empty stretch are a new speech.
+    repeated = DialogueHistory()
+    repeated.set_battle(False)
+    repeated.note(["はい"], 0.0)
+    repeated.note(["はい"], 0.2)
+    repeated.note([], 1.0)
+    repeated.note([], 1.2)
+    repeated.note(["はい"], 11.2)
+    repeated.note(["はい"], 11.4)
+    assert repeated.text() == "はい\n\nはい", repeated.text()
+    assert repeated.logged(False) == ([["はい"], ["はい"]], True), repeated.logged(False)
+
+    # The same words opening a fight stay in the overworld log as well.
+    crossed = DialogueHistory()
+    crossed.set_battle(False)
+    crossed.note(["うえ"], 0.0)
+    crossed.note(["うえ"], 0.2)
+    crossed.note([], 0.4)
+    crossed.note([], 0.6)
+    crossed.separate()
+    crossed.set_battle(True)
+    crossed.note(["うえ"], 0.8)
+    crossed.note(["うえ"], 1.0)
+    assert crossed.logged(False) == ([["うえ"]], False), crossed.logged(False)
+    assert crossed.logged(True) == ([["うえ"]], True), crossed.logged(True)
+    assert crossed.text() == "うえ\n\nうえ", crossed.text()
+
+    with tempfile.TemporaryDirectory() as folder:
+        folder_path = Path(folder)
+        PlayLogs(folder_path).update(repeated)
+        assert (folder_path / "overworld.txt").read_text(encoding="utf-8") == "はい\n\nはい\n"
+        PlayLogs(folder_path / "battle-cross").update(crossed)
+        assert (folder_path / "battle-cross" / "overworld.txt").read_text(encoding="utf-8") == (
+            "うえ\n\n"
+        )
+        assert (folder_path / "battle-cross" / "battle.txt").read_text(encoding="utf-8") == "うえ\n"
+        first = DialogueHistory()
+        first.set_battle(False)
+        first.note(["はい"], 0.0)
+        first.note(["はい"], 0.2)
+        PlayLogs(folder_path / "restart").update(first)
+        assert (folder_path / "restart" / "overworld.txt").read_text(encoding="utf-8") == "はい\n"
+        second = DialogueHistory()
+        second.set_battle(False)
+        second.note(["はい、わかりました"], 0.0)
+        second.note(["はい、わかりました"], 0.2)
+        PlayLogs(folder_path / "restart").update(second)
+        assert (folder_path / "restart" / "overworld.txt").read_text(encoding="utf-8") == (
+            "はい\n\nはい、わかりました\n"
+        )
 
     def tone(nframes: int, rate: int = 1000) -> bytes:
         buf = io.BytesIO()
